@@ -1,0 +1,28 @@
+# A tag such as v0.1.0 builds the programs and publishes them as a release.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo build --release --locked
+      - name: Package
+        run: |
+          ./scripts/package.ps1
+          Compress-Archive -Path dist/rs-shell/* -DestinationPath rs-shell-x64.zip
+          $hash = (Get-FileHash rs-shell-x64.zip -Algorithm SHA256).Hash.ToLower()
+          Set-Content rs-shell-x64.zip.sha256 "$hash  rs-shell-x64.zip" -Encoding ascii
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME rs-shell-x64.zip rs-shell-x64.zip.sha256 --title "rs-shell $env:GITHUB_REF_NAME" --notes "Extract the ZIP file and open install.exe. See the README for more."

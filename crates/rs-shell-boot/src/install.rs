@@ -14,7 +14,7 @@ const BIOS: &str = r"HARDWARE\DESCRIPTION\System\BIOS";
 const STOCK_MAPPING: &str = r"SYS:Microsoft\Windows NT\CurrentVersion\Winlogon";
 
 /// Every program that has to be in the same folder.
-const FILES: [&str; 8] = [
+pub const FILES: [&str; 8] = [
     "rs-shell-boot.exe",
     "rs-bar.exe",
     "rs-desktop.exe",

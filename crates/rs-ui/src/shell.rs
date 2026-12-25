@@ -80,7 +80,7 @@ fn keep_link(folder: &std::path::Path, target: &std::path::Path) -> windows::cor
             !std::path::Path::new(file).exists()
                 || redirect::read_link(file).is_ok_and(|(to, _)| to.eq_ignore_ascii_case(&what))
         });
-    file.map_or(Ok(()), |file| redirect::write_link(&file, &what))
+    file.map_or(Ok(()), |file| redirect::write_link(&file, &what, ""))
 }
 
 fn long_name(path: &std::path::Path) -> std::path::PathBuf {

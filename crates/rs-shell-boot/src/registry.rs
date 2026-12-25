@@ -7,8 +7,8 @@ use windows::{
     Win32::{
         Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR},
         System::Registry::{
-            HKEY, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
-            RegSetKeyValueW,
+            HKEY, HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW,
+            RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
         },
     },
     core::{HSTRING, w},
@@ -71,6 +71,30 @@ pub fn write_string(subkey: &str, name: &str, value: &str) -> windows::core::Res
     })
 }
 
+/// The same for a number.
+pub fn write_number(subkey: &str, name: &str, value: u32) -> windows::core::Result<()> {
+    // SAFETY: the names are valid strings; pointer and size describe `value`.
+    check(unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(subkey),
+            &HSTRING::from(name),
+            REG_DWORD.0,
+            Some((&raw const value).cast()),
+            size_of::<u32>() as u32,
+        )
+    })
+}
+
+/// Deletes a key below HKCU with everything in it. It may be gone already.
+pub fn delete_key(subkey: &str) -> windows::core::Result<()> {
+    // SAFETY: the name is a valid string.
+    match unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(subkey)) } {
+        ERROR_FILE_NOT_FOUND => Ok(()),
+        code => check(code),
+    }
+}
+
 /// Deletes the user's shell override if it is ours. Returns whether it was.
 pub fn restore_explorer(subkey: &str) -> windows::core::Result<bool> {
     let ours = read_shell(subkey)?
@@ -86,8 +110,6 @@ pub fn restore_explorer(subkey: &str) -> windows::core::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::System::Registry::RegDeleteTreeW;
-
     use super::*;
 
     fn write_shell(subkey: &str, value: &str) {
@@ -108,7 +130,8 @@ mod tests {
         assert!(restore_explorer(&subkey).unwrap());
         assert_eq!(read_shell(&subkey).unwrap(), None);
 
-        // SAFETY: the subkey was created by this test.
-        check(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(subkey)) }).unwrap();
+        write_number(&subkey, "Number", 1).unwrap();
+        delete_key(&subkey).unwrap();
+        delete_key(&subkey).unwrap();
     }
 }

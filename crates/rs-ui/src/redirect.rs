@@ -104,11 +104,12 @@ fn name_of(item: &IShellItem) -> Option<String> {
 }
 
 /// Makes a shortcut, or writes over the old one.
-pub fn write_link(file: &str, target: &str) -> Result<()> {
+pub fn write_link(file: &str, target: &str, arguments: &str) -> Result<()> {
     // SAFETY: COM is initialized on this thread, and the strings outlive the calls.
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(&HSTRING::from(target))?;
+        link.SetArguments(&HSTRING::from(arguments))?;
         link.cast::<IPersistFile>()?.Save(&HSTRING::from(file), true)
     }
 }

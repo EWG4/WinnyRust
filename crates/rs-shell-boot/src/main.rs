@@ -12,6 +12,7 @@ mod job;
 mod policy;
 mod recovery;
 mod registry;
+mod setup;
 mod supervisor;
 
 use std::{process::ExitCode, time::Duration};
@@ -33,6 +34,9 @@ rs-shell-boot: rs-shell session supervisor
   (no option)          Run as the session's shell. Refused while explorer.exe is the shell.
   --skip-autorun       The same, without starting the startup programs.
   --dry-run            Run beside explorer.exe. Changes nothing permanent.
+  --install            Copy rs-shell to %LOCALAPPDATA%\\Programs and add it to Start and to
+                       Settings > Apps. explorer.exe stays the shell. Same as install.exe.
+  --uninstall          Undo that, and make explorer.exe the shell again.
   --install-hkcu       Make rs-shell the shell of this user at the next sign-in. Only in a
                        virtual machine, unless --not-a-vm is added.
   --list-autorun       Show the startup programs, without starting them.
@@ -51,11 +55,16 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
+        [] if setup::is_installer() => setup::with_messages(),
         [] => run(RunMode::Shell, true),
         ["--skip-autorun"] => run(RunMode::Shell, false),
         ["--dry-run"] => run(RunMode::DryRun, false),
         ["--install-hkcu"] => install_command(false),
         ["--install-hkcu", "--not-a-vm"] => install_command(true),
+        ["--install"] => {
+            setup_command(|| Ok(format!("installed in {}", setup::install()?.display())))
+        }
+        ["--uninstall"] => setup_command(setup::uninstall),
         ["--list-autorun"] => {
             console::print(&autorun::describe());
             Ok(())
@@ -83,6 +92,14 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn setup_command(action: impl FnOnce() -> anyhow::Result<String>) -> anyhow::Result<()> {
+    start_logging(&Config::default());
+    let summary = action()?;
+    tracing::info!("{summary}");
+    console::print(&summary);
+    Ok(())
 }
 
 fn install_command(outside_vm: bool) -> anyhow::Result<()> {

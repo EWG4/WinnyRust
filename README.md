@@ -12,6 +12,8 @@ search, desktop, file manager, settings and task manager.
 
 > **Early and personal software.** It replaces a central part of Windows. Try it in a virtual machine first.
 
+**[Install](#install)** · **[Releases](https://github.com/EWG4/WinnyRust/releases)**
+
 ## Taskbar
 
 Pinned and running programs, tray, language, notifications and clock. At any edge of the screen, floating or
@@ -67,31 +69,49 @@ Store apps such as Xbox, Photos and the Microsoft Store work without `explorer.e
 `ShellAppRuntime.exe`. That is a part of Windows 11 that Microsoft does not document. It starts with the first
 app that needs it.
 
+## Install
+
+For Windows 11 x64. No administrator rights needed.
+
+1. Download **[rs-shell-x64.zip](https://github.com/EWG4/WinnyRust/releases/latest/download/rs-shell-x64.zip)**.
+2. Right-click it, **Extract All**.
+3. Open **install.exe** in the extracted folder.
+
+`explorer.exe` stays your shell. **Start > Try rs-shell** runs rs-shell beside it. If `explorer.exe` ends
+meanwhile, rs-shell takes over until the next sign-in.
+
+The programs are not signed, so Windows may warn about them. The SHA-256 of the ZIP file is on the
+[release page](https://github.com/EWG4/WinnyRust/releases/latest). GitHub builds it from this source code.
+
+**Update:** the same three steps.
+
+### Make it your shell
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\rs-shell\rs-shell-boot.exe" --install-hkcu --not-a-vm
+```
+
+Then sign out and in again. Only your user is affected.
+
+### Go back
+
+Ctrl+Alt+Shift+Backspace brings `explorer.exe` back at once and undoes the step above.
+
+### Uninstall
+
+Settings > Apps > Installed apps > rs-shell. Your settings stay in `%LOCALAPPDATA%\rs-shell`; delete that
+folder if you do not want them any more.
+
 ## Build
 
-Windows 11 x64, Rust 1.95 or newer, and the Visual C++ build tools.
+Rust 1.95 or newer and the Visual C++ build tools.
 
 ```powershell
 cargo build --release
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+powershell -NoProfile -File scripts\package.ps1
 ```
 
-The programs are then in `dist\rs-shell`.
-
-## Try it
-
-```powershell
-.\dist\rs-shell\rs-shell-boot.exe --dry-run
-```
-
-This runs the taskbar beside `explorer.exe` and changes nothing permanent. If `explorer.exe` ends meanwhile,
-rs-shell takes over until the next sign-in.
-
-`--install-hkcu` makes it the shell of the current user. It refuses outside of a virtual machine unless told
-otherwise. `--help` lists everything else.
-
-**To get back:** Ctrl+Alt+Shift+Backspace returns to `explorer.exe` at once. `rs-shell-boot.exe --restore` does
-the same and removes the installation.
+The programs are then in `dist\rs-shell`. `rs-shell-boot.exe --help` lists what they can do.
 
 ## Programs
 
