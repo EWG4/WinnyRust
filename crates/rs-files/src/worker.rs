@@ -1,0 +1,464 @@
+//! Reading folders, searching, and loading icons and previews, away from the UI thread.
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+};
+
+use rs_system::{
+    names::{Finder, Names},
+    search,
+};
+use rs_ui::image::{self, Icon};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, WPARAM},
+    System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+    UI::WindowsAndMessaging::PostMessageW,
+};
+
+use crate::{
+    entry::{self, Entry},
+    facts::{self, Facts, Total},
+    filter::Filter,
+    history::{self, Known},
+    newfiles::{self, Template},
+    ops,
+    places::{self, Drive, Location},
+    shellspace,
+};
+
+/// Results of a search beyond this are of no use to anyone.
+const MAX_FOUND: usize = 5000;
+
+pub enum Answer {
+    /// The contents of a location. `serial` tells which request this answers.
+    Listing {
+        serial: usize,
+        entries: std::io::Result<Vec<Entry>>,
+    },
+    /// More search results, and whether the search is over.
+    Found {
+        serial: usize,
+        entries: Vec<Entry>,
+        finished: bool,
+    },
+    Drives(Vec<Drive>),
+    Facts(Facts),
+    /// The size of a folder, so far.
+    Total(Total),
+    /// What the home page and the sidebar show besides folders.
+    Known(Known),
+    Templates(Vec<Template>),
+    Icon(String, Option<Icon>),
+    /// Names of file types by extension.
+    Kind(String, String),
+}
+
+enum List {
+    Location { serial: usize, location: Location, show_hidden: bool },
+    Drives,
+    Templates,
+}
+
+/// About what was opened. Afterwards everything is read again.
+enum Note {
+    Nothing,
+    Visit(PathBuf, bool),
+    Favorite(Vec<PathBuf>, bool),
+    Forget(PathBuf),
+}
+
+enum Look {
+    Picture(Picture),
+    Facts(Entry, u32),
+}
+
+struct Picture {
+    key: String,
+    source: PathBuf,
+    size: u32,
+    preview: bool,
+    /// Also find out what this extension is called.
+    kind: Option<(String, bool)>,
+}
+
+/// Three threads: neither a slow preview nor many shortcuts hold up opening the next folder.
+pub struct Worker {
+    lists: Sender<List>,
+    notes: Sender<Note>,
+    looks: Sender<Look>,
+    post: Post,
+    /// Tells the thread that adds up a folder to give up.
+    measuring: RefCell<Arc<AtomicBool>>,
+    /// The newest listing. Older searches stop.
+    current: Arc<AtomicUsize>,
+}
+
+#[derive(Clone)]
+struct Post {
+    answers: Sender<Answer>,
+    window: isize,
+    message: u32,
+}
+
+impl Post {
+    fn send(&self, answer: Answer) -> bool {
+        if self.answers.send(answer).is_err() {
+            return false;
+        }
+        let window = HWND(self.window as *mut _);
+        // SAFETY: posting from another thread is allowed; no pointers are passed.
+        let _ = unsafe { PostMessageW(Some(window), self.message, WPARAM(0), LPARAM(0)) };
+        true
+    }
+}
+
+fn thread(name: &str, body: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new().name(name.into()).spawn(move || {
+        // SAFETY: COM for this thread; paired with CoUninitialize below.
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        body();
+        if com.is_ok() {
+            // SAFETY: pairs with the successful CoInitializeEx above.
+            unsafe { CoUninitialize() };
+        }
+    })?;
+    Ok(())
+}
+
+impl Worker {
+    pub fn start(hwnd: HWND, message: u32) -> std::io::Result<(Self, Receiver<Answer>)> {
+        let (answers, results) = mpsc::channel();
+        let post = Post { answers, window: hwnd.0 as isize, message };
+        let (lists, list_jobs) = mpsc::channel::<List>();
+        let (pictures, picture_jobs) = mpsc::channel::<Look>();
+        let current = Arc::new(AtomicUsize::new(0));
+        let (newest, sender) = (Arc::clone(&current), post.clone());
+        let own = post.clone();
+        let (notes, note_jobs) = mpsc::channel::<Note>();
+        let reader = post.clone();
+        thread("history", move || {
+            while let Ok(first) = note_jobs.recv() {
+                for note in std::iter::once(first).chain(note_jobs.try_iter()) {
+                    match note {
+                        Note::Nothing => {}
+                        Note::Visit(path, is_dir) => history::visit(&path, is_dir),
+                        Note::Favorite(paths, on) => history::set_favorite(&paths, on),
+                        Note::Forget(path) => history::forget(&path),
+                    }
+                }
+                if !reader.send(Answer::Known(history::read())) {
+                    break;
+                }
+            }
+        })?;
+        thread("lists", move || {
+            let mut finder = rs_ipc::paths::names_file().ok().map(Finder::new);
+            while let Ok(job) = list_jobs.recv() {
+                let alive = match job {
+                    List::Drives => sender.send(Answer::Drives(places::drives())),
+                    List::Templates => sender.send(Answer::Templates(newfiles::list())),
+                    List::Location { serial, .. } if serial != newest.load(Ordering::Relaxed) => {
+                        true // the user has already moved on
+                    }
+                    List::Location { serial, location, show_hidden } => {
+                        if !matches!(location, Location::Search { .. })
+                            && let Some(finder) = &mut finder
+                        {
+                            finder.forget();
+                        }
+                        list(&sender, &newest, serial, &location, show_hidden, &mut finder)
+                    }
+                };
+                if !alive {
+                    break;
+                }
+            }
+        })?;
+        thread("pictures", move || {
+            let mut waiting: Vec<Look> = Vec::new();
+            let mut kinds = HashMap::new();
+            loop {
+                if waiting.is_empty() {
+                    let Ok(job) = picture_jobs.recv() else { break };
+                    waiting.push(job);
+                }
+                waiting.extend(picture_jobs.try_iter());
+                // The newest is what is on screen now.
+                let job = match waiting.pop() {
+                    Some(Look::Picture(job)) => job,
+                    Some(Look::Facts(entry, page)) => {
+                        post.send(Answer::Facts(facts::look(&entry, page)));
+                        continue;
+                    }
+                    None => continue,
+                };
+                if let Some((extension, is_dir)) = job.kind
+                    && !kinds.contains_key(&extension)
+                {
+                    let text = entry::kind_text(&extension, is_dir);
+                    kinds.insert(extension.clone(), ());
+                    post.send(Answer::Kind(extension, text));
+                }
+                let source = job.source.display().to_string();
+                let picture = if job.preview {
+                    image::thumbnail(&source, job.size)
+                } else {
+                    image::from_shell_item(&source, job.size)
+                };
+                // Some previews are far larger than asked for.
+                let picture = picture.ok().map(|picture| {
+                    let longest = picture.width.max(picture.height);
+                    if longest > job.size as usize * 3 / 2 {
+                        let (width, height) = picture.fitted(job.size as usize);
+                        picture.resize(width, height)
+                    } else {
+                        picture
+                    }
+                });
+                if !post.send(Answer::Icon(job.key, picture.map(Icon::from))) {
+                    break;
+                }
+            }
+        })?;
+        let measuring = RefCell::default();
+        Ok((Self { lists, notes, looks: pictures, post: own, measuring, current }, results))
+    }
+
+    /// Reads a location. Any earlier request that is not finished is dropped.
+    pub fn list(&self, location: Location, show_hidden: bool) -> usize {
+        let serial = self.current.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.lists.send(List::Location { serial, location, show_hidden });
+        serial
+    }
+
+    pub fn drives(&self) {
+        let _ = self.lists.send(List::Drives);
+    }
+
+    pub fn known(&self) {
+        let _ = self.notes.send(Note::Nothing);
+    }
+
+    /// Something was opened.
+    pub fn visit(&self, path: PathBuf, is_dir: bool) {
+        let _ = self.notes.send(Note::Visit(path, is_dir));
+    }
+
+    pub fn set_favorite(&self, paths: Vec<PathBuf>, on: bool) {
+        let _ = self.notes.send(Note::Favorite(paths, on));
+    }
+
+    /// Takes it off the lists.
+    pub fn forget(&self, path: PathBuf) {
+        let _ = self.notes.send(Note::Forget(path));
+    }
+
+    pub fn templates(&self) {
+        let _ = self.lists.send(List::Templates);
+    }
+
+    /// `page` counts for documents.
+    pub fn facts(&self, entry: &Entry, page: u32) {
+        let _ = self.looks.send(Look::Facts(entry.clone(), page));
+    }
+
+    /// Adds up a folder on a thread of its own, instead of the one before. `None` only stops.
+    pub fn measure(&self, folder: Option<PathBuf>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.measuring.replace(Arc::clone(&stop)).store(true, Ordering::Relaxed);
+        let Some(folder) = folder else { return };
+        let post = self.post.clone();
+        let result = std::thread::Builder::new().name("measure".into()).spawn(move || {
+            facts::measure(&folder, &stop, |total| _ = post.send(Answer::Total(total)));
+        });
+        if let Err(error) = result {
+            tracing::error!(%error, "could not start a thread");
+        }
+    }
+
+    pub fn picture(
+        &self,
+        key: String,
+        source: &Path,
+        size: u32,
+        preview: bool,
+        kind: Option<(String, bool)>,
+    ) {
+        let source = source.to_owned();
+        let _ = self.looks.send(Look::Picture(Picture { key, source, size, preview, kind }));
+    }
+}
+
+fn list(
+    post: &Post,
+    newest: &AtomicUsize,
+    serial: usize,
+    location: &Location,
+    show_hidden: bool,
+    finder: &mut Option<Finder>,
+) -> bool {
+    let entries = match location {
+        Location::Home => Ok(Vec::new()),
+        Location::Folder(path) => entry::read(path, show_hidden),
+        Location::RecycleBin => ops::recycle_bin().map_err(std::io::Error::from),
+        Location::Shell { name, .. } => shellspace::read(name).map_err(std::io::Error::from),
+        Location::Search { root, query } => {
+            let cancelled = || newest.load(Ordering::Relaxed) != serial;
+            let names = finder.as_mut().and_then(Finder::ready);
+            search(root, names, query, show_hidden, &cancelled, &mut |entries, finished| {
+                post.send(Answer::Found { serial, entries, finished });
+            });
+            return true;
+        }
+    };
+    post.send(Answer::Listing { serial, entries })
+}
+
+/// All names on this drive are known already, so only the facts have to be read.
+fn from_names(
+    names: &Names,
+    filter: &Filter,
+    wanted: &[Vec<&str>],
+    root: &Path,
+    show_hidden: bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    found: &mut dyn FnMut(Vec<Entry>, bool),
+) {
+    let mut hits = Vec::new();
+    for words in wanted {
+        hits.extend(names.find(words, Some(root), MAX_FOUND, cancelled));
+    }
+    if wanted.len() > 1 {
+        let mut seen = std::collections::HashSet::new();
+        hits.retain(|hit| seen.insert(hit.path.clone()));
+        hits.sort_by_key(|hit| hit.rank);
+    }
+    let (mut batch, mut last) = (Vec::new(), std::time::Instant::now());
+    for hit in hits.into_iter().take(MAX_FOUND) {
+        if cancelled() {
+            return;
+        }
+        let (Some(name), Ok(facts)) = (hit.path.file_name(), std::fs::symlink_metadata(&hit.path))
+        else {
+            continue;
+        };
+        let mut entry = entry::describe(hit.path.clone(), name, &facts);
+        if (show_hidden || !entry.hidden) && filter.matches(&entry) {
+            entry.origin = hit.path.parent().map(|folder| folder.display().to_string());
+            batch.push(entry);
+        }
+        if !batch.is_empty() && last.elapsed().as_millis() > 100 {
+            found(std::mem::take(&mut batch), false);
+            last = std::time::Instant::now();
+        }
+    }
+    if !cancelled() {
+        found(batch, true);
+    }
+}
+
+/// Every word has to be in the name. `*.pdf` finds an extension.
+fn search(
+    root: &Path,
+    names: Option<&Names>,
+    query: &str,
+    show_hidden: bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    found: &mut dyn FnMut(Vec<Entry>, bool),
+) {
+    let filter = Filter::new(query);
+    if let Some(names) = names.filter(|names| names.covers(root))
+        && let Some(wanted) = filter.names()
+    {
+        return from_names(names, &filter, &wanted, root, show_hidden, cancelled, found);
+    }
+    let mut folders = std::collections::VecDeque::from([root.to_owned()]);
+    let (mut batch, mut total) = (Vec::new(), 0);
+    let mut known = std::collections::HashSet::new();
+    // Windows may know the answer already. The rest is looked at all the same: not every folder
+    // is in its index.
+    if !query.contains([':', '*']) {
+        let root = root.display().to_string();
+        let paths = search::find(query, Some(&root), false, 200).unwrap_or_default();
+        for path in paths {
+            let (Some(name), Ok(facts)) = (path.file_name(), std::fs::symlink_metadata(&path))
+            else {
+                continue;
+            };
+            let mut entry = entry::describe(path.clone(), name, &facts);
+            if (show_hidden || !entry.hidden) && filter.matches(&entry) {
+                entry.origin = path.parent().map(|folder| folder.display().to_string());
+                known.insert(path);
+                batch.push(entry);
+                total += 1;
+            }
+        }
+        if !batch.is_empty() && !cancelled() {
+            found(std::mem::take(&mut batch), false);
+        }
+    }
+    let mut last = std::time::Instant::now();
+    while let Some(folder) = folders.pop_front() {
+        if cancelled() {
+            return;
+        }
+        for mut entry in entry::read(&folder, show_hidden).unwrap_or_default() {
+            // Not into links, which can lead in circles.
+            if entry.is_dir && std::fs::symlink_metadata(&entry.path).is_ok_and(|m| m.is_dir()) {
+                folders.push_back(entry.path.clone());
+            }
+            if cancelled() {
+                return;
+            }
+            if filter.matches(&entry) && !known.contains(&entry.path) {
+                entry.origin = Some(folder.display().to_string());
+                batch.push(entry);
+                total += 1;
+            }
+        }
+        if total >= MAX_FOUND {
+            break;
+        }
+        // Often enough to look alive.
+        if !batch.is_empty() && last.elapsed().as_millis() > 150 {
+            found(std::mem::take(&mut batch), false);
+            last = std::time::Instant::now();
+        }
+    }
+    found(batch, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn searching_goes_into_subfolders() {
+        let root = std::env::temp_dir().join(format!("rs-files-search-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a").join("Deep Report")).unwrap();
+        for name in ["report 2026.pdf", "other.txt", r"a\Deep Report\Final REPORT.pdf"] {
+            std::fs::write(root.join(name), "").unwrap();
+        }
+        let names = |query: &str| {
+            let mut names = Vec::new();
+            search(&root, None, query, false, &|| false, &mut |entries, _| {
+                names.extend(entries.into_iter().map(|entry| entry.name));
+            });
+            names.sort();
+            names
+        };
+        assert_eq!(names("report"), ["Deep Report", "Final REPORT.pdf", "report 2026.pdf"]);
+        assert_eq!(names("*.pdf final"), ["Final REPORT.pdf"]);
+        let mut called = false;
+        search(&root, None, "report", false, &|| true, &mut |_, _| called = true);
+        assert!(!called, "a cancelled search stays silent");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

@@ -1,0 +1,76 @@
+# rs-shell settings. Remove "#: " to activate a line, then use
+#     rs-shell-boot.exe --reload
+# or "Reload settings" in the taskbar's right-click menu.
+
+#: log_level = "info"            # error, warn, info, debug
+
+[ui]
+#: design = "soft"               # "soft" or "glass"
+#: palette = "graphite"          # graphite, steel, silver, dark, light, windows, midnight,
+                                # forest, plum, sand or clear
+#: accent = "#4CC2FF"            # default: that of the palette or of Windows
+#: background = "#0D0D0E"        # each of these replaces one color of the palette
+#: surface = "#1D1D20"           # cards and buttons
+#: field = "#080809"             # text boxes and pages
+#: popup = "#161618"             # menus, dialogs and Start
+#: bar = "#101012"
+#: text = "#E9E9EC"
+#: highlight = "#FFFFFF"         # what is selected or under the pointer
+#: border = "#303034"
+#: danger = "#C42B1C"
+#: attention = "#FCB040"
+#: good = "#6CCB5F"
+#: opacity = 100                 # percent; less lets the wallpaper through
+#: roundness = 100               # percent, 0 to 200
+
+[bar]
+#: style = "floating"            # "floating" or "full"
+#: edge = "bottom"               # "bottom", "top", "left" or "right"
+#: height = 48
+#: all_monitors = true
+#: show_seconds = false
+#: autohide = false              # slides away while nobody needs it
+#: show_search = true
+#: show_widgets = true
+#: show_bell = true             # the notifications next to the clock
+#: show_flashing = true         # programs that want attention light up
+#: indicator = "bar"            # where the volume shows: "bar", "top" or "corner"
+#: telemetry = false             # processor and memory use, every two seconds
+#: tray_shown = []               # programs whose icons are not behind the arrow: ["discord.exe"]
+#: replace_windows_taskbar = true  # only while running beside explorer.exe
+#: pinned = []                   # paths; default: what is pinned in Windows
+
+[launcher]
+#: pinned = []                   # paths; default: chosen from your programs
+#: show_recent = true
+#: folders = ["documents", "downloads"]  # next to the power buttons
+#: picture = 'C:\Pictures\me.jpg'
+
+[files]
+#: show_hidden = false
+#: show_extensions = true
+#: thumbnails = true
+#: replace_explorer = true       # the folder button on the taskbar opens rs-files
+
+[desktop]                        # only when rs-shell is the shell
+#: wallpaper = 'C:\Pictures\wall.jpg'
+#: color = "#1C2B3A"
+#: slideshow = 'C:\Pictures'   # one picture after the other
+#: slideshow_minutes = 30
+#: slideshow_shuffle = false
+
+[notifications]
+#: do_not_disturb = false
+#: quiet_from = "22:00"          # no pictures between these two; default: never
+#: quiet_to = "07:00"
+#: quiet_fullscreen = true
+#: seconds = 5                   # how long one stays
+
+[screen]                         # colors of the whole screen
+#: night_light = false
+#: night_strength = 50           # 0 to 100
+#: night_from = "20:00"          # only between these two; default: always
+#: night_to = "07:00"
+#: filter = "none"               # grayscale, inverted, negative, deuteranopia, protanopia, tritanopia
+#: tint = "#FFE8C0"
+#: tint_strength = 20

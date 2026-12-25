@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+rs-ipc = { path = "crates/rs-ipc" }
+rs-files = { path = "crates/rs-files" }
+rs-system = { path = "crates/rs-system" }
+rs-ui = { path = "crates/rs-ui", default-features = false }
+windows = "0.101"
+# Named by the code that `#[implement]` generates.
+windows-core = "0.101"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+toml_edit = "0.25"
+postcard = { version = "1", features = ["use-std"] }
+nucleo-matcher = "0.3"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+tracing-appender = "0.2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# Every pixel goes through this crate.
+[profile.release.package.rs-ui]
+opt-level = 3
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.rs-ui]
+opt-level = 2

@@ -1,0 +1,5 @@
+/target
+/dist
+/scripts/rs-shell-backup
+*.pdb
+*.log
