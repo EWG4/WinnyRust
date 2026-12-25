@@ -80,8 +80,10 @@ For Windows 11 x64. No administrator rights needed.
 `explorer.exe` stays your shell. **Start > Try rs-shell** runs rs-shell beside it. If `explorer.exe` ends
 meanwhile, rs-shell takes over until the next sign-in.
 
-The programs are not signed, so Windows may warn about them. The SHA-256 of the ZIP file is on the
-[release page](https://github.com/EWG4/WinnyRust/releases/latest). GitHub builds it from this source code.
+The programs are new and not signed, so SmartScreen stops install.exe with "Windows protected your PC". Whether
+to run it anyway (**More info**) is your decision. GitHub builds the ZIP file from this source code, and its
+SHA-256 is on the [release page](https://github.com/EWG4/WinnyRust/releases/latest). You can also
+[build it yourself](#build).
 
 **Update:** the same three steps.
 
