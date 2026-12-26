@@ -40,7 +40,9 @@ use windows::{
                 USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME,
                 USN_REASON_RENAME_OLD_NAME, USN_RECORD_V2,
             },
-            Threading::CreateMutexW,
+            Threading::{
+                CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+            },
         },
     },
     core::{HSTRING, w},
@@ -375,7 +377,8 @@ struct Crawl {
 }
 
 impl Crawl {
-    fn run(first: Vec<(Dir, String, Vec<u8>)>, base: u32, threads: usize) -> Names {
+    /// `quiet`: whatever else needs the drive comes first.
+    fn run(first: Vec<(Dir, String, Vec<u8>)>, base: u32, threads: usize, quiet: bool) -> Names {
         let mut names = Names::default();
         let mut waiting = Vec::new();
         for (dir, path, name) in first {
@@ -391,7 +394,15 @@ impl Crawl {
         };
         std::thread::scope(|scope| {
             for _ in 0..threads {
-                scope.spawn(|| crawl.work(base));
+                scope.spawn(|| {
+                    if quiet {
+                        // SAFETY: the pseudo-handle of this thread, which ends with its work.
+                        let _ = unsafe {
+                            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)
+                        };
+                    }
+                    crawl.work(base);
+                });
             }
         });
         crawl.found.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -489,12 +500,12 @@ impl Names {
     /// Reads all folders of these drives. Takes from seconds to minutes.
     pub fn build(roots: &[String]) -> Self {
         let mut names = Self::default();
-        names.read_drives(roots);
+        names.read_drives(roots, false);
         names
     }
 
     /// What was known about them is replaced.
-    fn read_drives(&mut self, roots: &[String]) {
+    fn read_drives(&mut self, roots: &[String], quiet: bool) {
         let parts: Vec<(Volume, Names)> = std::thread::scope(|scope| {
             let work: Vec<_> = roots
                 .iter()
@@ -506,7 +517,8 @@ impl Names {
                         let threads = if has_heads(root) { 4 } else { 16 };
                         let first = Dir { parent: NONE, id: 0, name: (0, 0), files: (0, 0) };
                         let name = root.trim_end_matches('\\').as_bytes().to_vec();
-                        let found = Crawl::run(vec![(first, root.clone(), name)], 0, threads);
+                        let found =
+                            Crawl::run(vec![(first, root.clone(), name)], 0, threads, quiet);
                         (Volume { root: root.clone(), journal, next, first: 0 }, found)
                     })
                 })
@@ -1545,6 +1557,8 @@ pub fn refresh(file: &Path) -> io::Result<()> {
     };
     let mut names = Names::load(file).unwrap_or_default();
     let all = names.old;
+    // There is something to search in meanwhile.
+    let quiet = !names.is_empty();
     let (lost, _) = names.update();
     let present = drives();
     let roots = names.volumes.iter().map(|volume| volume.root.clone());
@@ -1567,7 +1581,7 @@ pub fn refresh(file: &Path) -> io::Result<()> {
     for (_, root) in wanted {
         let start = Instant::now();
         // What was known until now is in the file and can be searched in the meantime.
-        names.read_drives(std::slice::from_ref(&root));
+        names.read_drives(std::slice::from_ref(&root), quiet);
         left -= 1;
         if !all || left == 0 {
             names.save(file)?;
@@ -1618,7 +1632,8 @@ mod tests {
     fn crawl(folder: &Path) -> Names {
         let path = folder.display().to_string();
         let first = Dir { parent: NONE, id: 0, name: (0, 0), files: (0, 0) };
-        let mut names = Crawl::run(vec![(first, path.clone(), path.clone().into_bytes())], 0, 3);
+        let mut names =
+            Crawl::run(vec![(first, path.clone(), path.clone().into_bytes())], 0, 3, true);
         names.volumes.push(Volume { root: "C:\\".into(), journal: 0, next: 0, first: 0 });
         names
     }

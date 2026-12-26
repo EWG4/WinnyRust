@@ -18,6 +18,7 @@ use rs_ui::{
     field::{Field, Reaction},
     geometry::{Rect, rect},
     image::Icon,
+    kept,
     menu::{self, Item},
     monitor::{Screen, cursor},
     motion::Feel,
@@ -50,7 +51,6 @@ use windows::{
 use crate::{
     files::Found,
     hits::{Hit, Row, Scope},
-    icons,
     index::{self, Entry, Kind},
     pins,
     power::Power,
@@ -359,8 +359,10 @@ impl StartMenu {
         let cached = index::load();
         let indexing = cached.is_none();
         let entries = visible_entries(cached.unwrap_or_default(), mode);
-        let known: HashMap<String, Option<Icon>> =
-            icons::load().into_iter().map(|(item, image)| (item, Some(image.into()))).collect();
+        let known: HashMap<String, Option<Icon>> = kept::load(crate::worker::PICTURES)
+            .into_iter()
+            .map(|(item, image)| (item, Some(image.into())))
+            .collect();
         let menu = Self {
             mode,
             finder,

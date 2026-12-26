@@ -13,7 +13,7 @@ use std::{
 use rs_system::names::Finder;
 use rs_ui::{
     image::{self, Icon, Image},
-    shell,
+    kept, shell,
 };
 use windows::Win32::{
     Foundation::HWND,
@@ -22,7 +22,6 @@ use windows::Win32::{
 
 use crate::{
     files::{self, Found},
-    icons,
     index::{self, Entry},
 };
 
@@ -134,7 +133,7 @@ pub fn start(
                 }
                 Job::SaveIcons(list) => {
                     let pairs = list.iter().map(|(item, icon)| (item.as_str(), &*icon.image));
-                    if let Err(error) = icons::save(pairs) {
+                    if let Err(error) = kept::save(PICTURES, pairs) {
                         tracing::warn!(%error, "could not save the icons");
                     }
                     true
@@ -323,6 +322,9 @@ impl Desk {
         }
     }
 }
+
+/// The pictures of pinned apps from the last time.
+pub const PICTURES: &str = "icons.bin";
 
 /// Before the path of the user's picture, which is no icon.
 pub const AVATAR: &str = "avatar|";

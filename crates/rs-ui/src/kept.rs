@@ -1,9 +1,10 @@
-//! Icons of pinned apps on disk, so the first frame already shows them.
+//! Pictures on disk, so that the first frame already shows them.
 
 use std::{fs, io, path::PathBuf};
 
-use rs_ui::image::Image;
 use serde::{Deserialize, Serialize};
+
+use crate::image::Image;
 
 const VERSION: u32 = 3;
 
@@ -15,13 +16,15 @@ struct Stored {
     pixels: Vec<u8>,
 }
 
-fn file() -> io::Result<PathBuf> {
-    Ok(rs_ipc::paths::data_dir()?.join("cache").join("icons.bin"))
+fn file(name: &str) -> io::Result<PathBuf> {
+    Ok(rs_ipc::paths::data_dir()?.join("cache").join(name))
 }
 
-/// Empty if there is no usable cache.
-pub fn load() -> Vec<(String, Image)> {
-    let Some(bytes) = file().ok().and_then(|file| fs::read(file).ok()) else { return Vec::new() };
+/// Empty if there is nothing usable in this file.
+pub fn load(name: &str) -> Vec<(String, Image)> {
+    let Some(bytes) = file(name).ok().and_then(|file| fs::read(file).ok()) else {
+        return Vec::new();
+    };
     decode(&bytes).unwrap_or_default()
 }
 
@@ -60,8 +63,8 @@ fn encode<'a>(icons: impl Iterator<Item = (&'a str, &'a Image)>) -> io::Result<V
     Ok(bytes)
 }
 
-pub fn save<'a>(icons: impl Iterator<Item = (&'a str, &'a Image)>) -> io::Result<()> {
-    let file = file()?;
+pub fn save<'a>(name: &str, icons: impl Iterator<Item = (&'a str, &'a Image)>) -> io::Result<()> {
+    let file = file(name)?;
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
     }

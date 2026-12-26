@@ -35,6 +35,8 @@ pub mod glass;
 pub mod host;
 pub mod image;
 #[cfg(feature = "kit")]
+pub mod kept;
+#[cfg(feature = "kit")]
 pub mod liquid;
 #[cfg(feature = "kit")]
 pub mod menu;

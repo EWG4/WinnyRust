@@ -11,10 +11,12 @@ workspace = true
 [features]
 default = ["kit"]
 # Every program here needs it.
-kit = ["dep:rs-ipc"]
+kit = ["dep:rs-ipc", "dep:postcard", "dep:serde"]
 
 [dependencies]
 rs-ipc = { workspace = true, optional = true }
+postcard = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 tracing.workspace = true
 windows-core.workspace = true
 

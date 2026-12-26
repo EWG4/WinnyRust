@@ -4,7 +4,6 @@
 
 mod files;
 mod hits;
-mod icons;
 mod index;
 mod pins;
 mod power;

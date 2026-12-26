@@ -12,3 +12,8 @@
 - **Phones.** This PC and the sidebar show phones and cameras. Windows does not find the folders on them by their names
   again, so their ids are kept (`rs-ui/src/shell.rs`).
 - **Startup.** Some programs keep numbers in `RunOnce`. What cannot be started there is only written to the log.
+- **Icons at the start.** Asking Windows for the pictures of 60 shortcuts takes two seconds, and longer right after the
+  computer was turned on. They are kept in `cache/desktop-icons.bin` (`rs-ui/src/kept.rs`), shown with the first frame
+  and asked for again behind it. Small and medium icons are smaller.
+- **Reading the names again.** When a journal has run over, a drive is read with the lowest priority for the drive, since
+  the old names can be searched meanwhile.

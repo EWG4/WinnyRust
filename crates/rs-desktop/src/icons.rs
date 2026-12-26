@@ -24,7 +24,8 @@ use rs_ui::{
     field::{Field, Reaction, ctrl_down, key_down},
     geometry::{Color, Rect, rect},
     glass::Edge,
-    image::Icon,
+    image::{Icon, Image},
+    kept,
     menu::{self, Item},
     monitor::{Screen, cursor},
     motion::Feel,
@@ -68,6 +69,8 @@ const WM_APP_CHANGED: u32 = WM_APP + 2;
 const WM_APP_DONE: u32 = WM_APP + 3;
 const TRIM_TIMER: usize = 1;
 const TRIM_DELAY: u32 = 8_000;
+/// The pictures as they were the last time. Asking Windows for all of them takes seconds.
+const PICTURES: &str = "desktop-icons.bin";
 
 const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
@@ -100,6 +103,14 @@ struct Icons {
     selected: RefCell<BTreeSet<usize>>,
     focus: Cell<Option<usize>>,
     pictures: RefCell<HashMap<String, Option<Icon>>>,
+    /// Pictures from the last time. They are shown at once, and asked for again.
+    from_before: RefCell<HashSet<String>>,
+    /// Pictures have changed since they were written down.
+    unsaved: Cell<bool>,
+    /// Icons without a picture in this frame.
+    missing: Cell<usize>,
+    /// Until every icon has its picture.
+    began: Cell<Option<Instant>>,
     show_extensions: Cell<bool>,
     worker: OnceCell<Worker>,
     answers: OnceCell<Receiver<Answer>>,
@@ -197,6 +208,7 @@ impl IconWindow {
         let folders: Vec<PathBuf> =
             [FOLDERID_Desktop, FOLDERID_PublicDesktop].iter().filter_map(known).collect();
         let icons = Rc::new(Icons::new(below, folders, Saved::load()));
+        icons.remember(kept::load(PICTURES));
         let screen = screen();
         let options = ViewOptions {
             class: "rs-desktop-icons",
@@ -263,6 +275,10 @@ impl Icons {
             selected: RefCell::default(),
             focus: Cell::new(None),
             pictures: RefCell::default(),
+            from_before: RefCell::default(),
+            unsaved: Cell::new(false),
+            missing: Cell::new(0),
+            began: Cell::new(Some(Instant::now())),
             show_extensions: Cell::new(false),
             worker: OnceCell::new(),
             answers: OnceCell::new(),
@@ -378,14 +394,16 @@ impl Icons {
     fn picture(&self, entry: &Entry, size: u32) -> Option<Icon> {
         let preview = entry.has_preview() && !entry.is_shell;
         let load = |key: String, preview: bool| {
-            if let Some(known) = self.pictures.borrow().get(&key) {
-                return known.clone();
+            let known = self.pictures.borrow().get(&key).cloned();
+            if known.is_some() && !self.from_before.borrow_mut().remove(&key) {
+                return known.flatten();
             }
-            self.pictures.borrow_mut().insert(key.clone(), None);
+            let known = known.flatten();
+            self.pictures.borrow_mut().insert(key.clone(), known.clone());
             if let Some(worker) = self.worker.get() {
                 worker.picture(key, &entry.path, size, preview, None);
             }
-            None
+            known
         };
         let path = entry.path.display();
         if preview && let Some(icon) = load(format!("pre|{size}|{}|{path}", entry.modified), true) {
@@ -400,14 +418,76 @@ impl Icons {
         load(key, false)
     }
 
+    fn remember(&self, pictures: Vec<(String, Image)>) {
+        let keys = pictures.iter().map(|(key, _)| key.clone()).collect();
+        self.from_before.replace(keys);
+        let pictures = pictures.into_iter().map(|(key, image)| (key, Some(image.into())));
+        self.pictures.replace(pictures.collect());
+    }
+
+    fn take_picture(&self, key: String, icon: Option<Icon>) {
+        let mut pictures = self.pictures.borrow_mut();
+        if let Some(Some(known)) = pictures.get(&key)
+            && icon.as_ref().is_none_or(|icon| icon.image == known.image)
+        {
+            // As before, or Windows has none right now.
+            return;
+        }
+        self.unsaved.set(self.unsaved.get() || icon.is_some());
+        pictures.insert(key, icon);
+    }
+
+    /// For the next start: only what is on the desktop now.
+    fn keep_pictures(&self) {
+        if !self.unsaved.replace(false) || cfg!(test) {
+            return;
+        }
+        let paths: Vec<(String, String)> = {
+            let entries = self.entries.borrow();
+            let ends = |entry: &Entry| {
+                (format!("|{}", entry.path.display()), format!("|.{}", entry.extension()))
+            };
+            entries.iter().map(ends).collect()
+        };
+        let size = format!("{}|", self.pixels(screen().scale));
+        let wanted = |key: &str| {
+            key.strip_prefix("pre|").unwrap_or(key).starts_with(&size)
+                && paths.iter().any(|(path, kind)| key.ends_with(path) || key.ends_with(kind))
+        };
+        let pictures: Vec<(String, Icon)> = {
+            let pictures = self.pictures.borrow();
+            let there = pictures.iter().filter(|(key, _)| wanted(key));
+            there.filter_map(|(key, icon)| Some((key.clone(), icon.clone()?))).collect()
+        };
+        let work = move || {
+            let pairs = pictures.iter().map(|(key, icon)| (key.as_str(), &*icon.image));
+            if let Err(error) = kept::save(PICTURES, pairs) {
+                tracing::warn!(%error, "could not save the pictures");
+            }
+        };
+        // The drive may be busy.
+        if let Err(error) = std::thread::Builder::new().name("keep".into()).spawn(work) {
+            tracing::warn!(%error, "could not start a thread");
+        }
+    }
+
+    /// How large the pictures are that Windows is asked for.
+    fn pixels(&self, scale: f32) -> u32 {
+        ((self.saved.borrow().size.icon() * scale).ceil() as u32).max(48)
+    }
+
     fn take_answers(&self) {
         let Some(answers) = self.answers.get() else { return };
         while let Ok(answer) = answers.try_recv() {
             match answer {
-                Answer::Icon(key, icon) => _ = self.pictures.borrow_mut().insert(key, icon),
+                Answer::Icon(key, icon) => self.take_picture(key, icon),
                 Answer::Templates(templates) => _ = self.templates.replace(templates),
                 _ => {}
             }
+        }
+        if self.unsaved.get() {
+            // SAFETY: our own live window; no callback is passed.
+            unsafe { SetTimer(Some(self.hwnd.get()), TRIM_TIMER, TRIM_DELAY, None) };
         }
         self.repaint();
     }
@@ -1033,7 +1113,8 @@ impl Icons {
         } else {
             let shown = entry.display_name(self.show_extensions.get());
             // One line stands right below the picture, where the first of two would be.
-            let one = p.text_width(shown, NAME) <= name.w;
+            // So does a long word that cannot be broken.
+            let one = p.text_width(shown, NAME) <= name.w || !shown.contains([' ', '-']);
             let name = Rect { h: if one { 17.0 } else { name.h }, ..name };
             self.draw_name(p, name, shown, opacity);
         }
@@ -1048,10 +1129,12 @@ impl Icons {
         opacity: f32,
     ) {
         let icon = rect(at.x, at.y + 5.0, at.w, size).middle(size, size);
-        let pixels = (size * p.scale()).ceil() as u32;
-        match self.picture(entry, pixels.max(48)) {
+        match self.picture(entry, self.pixels(p.scale())) {
             Some(image) => p.icon(icon, &image, opacity),
-            None => p.glyph(icon, '\u{E7C3}', size * 0.5, theme::faint()),
+            None => {
+                self.missing.set(self.missing.get() + 1);
+                p.glyph(icon, '\u{E7C3}', size * 0.5, theme::faint());
+            }
         }
     }
 }
@@ -1115,10 +1198,16 @@ impl View for Icons {
             let grid = self.grid();
             let entries = self.entries.borrow();
             let cells = self.cells.borrow();
+            self.missing.set(0);
             for (index, (entry, &cell)) in entries.iter().zip(cells.iter()).enumerate() {
                 // An icon that gets another place slides there.
                 let place = p.glide(("icon", index, key_hash(entry)), grid.place(cell));
                 self.draw_icon(p, index, entry, place);
+            }
+            if self.missing.get() == 0
+                && let Some(began) = self.began.take()
+            {
+                tracing::info!(icons = entries.len(), time = ?began.elapsed(), "every icon is there");
             }
             if let Some((x, y)) = self.drag.get() {
                 let size = self.saved.borrow().size.icon();
@@ -1195,6 +1284,7 @@ impl View for Icons {
                 unsafe { SetTimer(Some(hwnd), TRIM_TIMER, TRIM_DELAY, None) };
             }
             WM_TIMER if w.0 == TRIM_TIMER => {
+                self.keep_pictures();
                 // Everything is on the screen. What it took to get there goes back to Windows.
                 // SAFETY: our own live window; the pseudo-handle is always valid, and the two
                 // maximum values mean "trim".
@@ -1303,6 +1393,33 @@ mod tests {
         assert_eq!(icons.cells.borrow()[find("a.txt")], moved, "it stays there");
         icons.command(SIZE);
         window.snapshot().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn pictures_from_the_last_time_are_there_at_once() {
+        let folder = sandbox("before");
+        let (icons, window) = window(vec![folder.clone()]);
+        let entry = icons.entries.borrow().iter().find(|e| e.name == "Folder").cloned().unwrap();
+        let key = format!("48|{}|{}", entry.modified, entry.path.display());
+        let before = Image::new(1, 1, vec![0xff00_ff00]);
+        icons.remember(vec![(key.clone(), before.clone())]);
+        let shown = |icons: &Icons| icons.picture(&entry, 48).map(|icon| (*icon.image).clone());
+        assert_eq!(shown(&icons), Some(before.clone()));
+        assert!(!icons.from_before.borrow().contains(&key), "asked for again, but only once");
+        icons.take_picture(key.clone(), None);
+        icons.take_picture(key.clone(), Some(before.clone().into()));
+        assert!(!icons.unsaved.get() && shown(&icons) == Some(before.clone()));
+        // Windows has a newer one.
+        for _ in 0..200 {
+            icons.take_answers();
+            if shown(&icons) != Some(before.clone()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(icons.unsaved.get() && shown(&icons).is_some_and(|image| image != before));
+        drop(window);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

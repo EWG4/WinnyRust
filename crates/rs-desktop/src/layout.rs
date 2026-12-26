@@ -26,16 +26,16 @@ impl Size {
     /// The picture, in points.
     pub fn icon(self) -> f32 {
         match self {
-            Self::Small => 34.0,
-            Self::Medium => 48.0,
+            Self::Small => 30.0,
+            Self::Medium => 40.0,
             Self::Large => 88.0,
         }
     }
 
     fn cell(self) -> (f32, f32) {
         match self {
-            Self::Small => (84.0, 84.0),
-            Self::Medium => (96.0, 104.0),
+            Self::Small => (80.0, 80.0),
+            Self::Medium => (90.0, 94.0),
             Self::Large => (128.0, 146.0),
         }
     }
@@ -215,7 +215,7 @@ mod tests {
 
     fn cells() -> Cells {
         // Three rows of medium icons.
-        Cells::new(rect(0.0, 0.0, 700.0, 3.2 * 104.0 + 24.0), Size::Medium)
+        Cells::new(rect(0.0, 0.0, 700.0, 3.2 * 94.0 + 24.0), Size::Medium)
     }
 
     fn keys(count: usize) -> Vec<String> {
