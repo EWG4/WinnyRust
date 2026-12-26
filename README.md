@@ -3,9 +3,9 @@
 A desktop shell for Windows 11, written in Rust. It takes the place of `explorer.exe`: taskbar, Start and
 search, desktop, file manager, settings and task manager.
 
-[![The video: one search in File Explorer and in WinnyRust, colors, copying](docs/video/preview.gif)](https://github.com/EWG4/WinnyRust/raw/main/docs/video/winnyrust.mp4)
+[![The video: one search in File Explorer and in WinnyRust, colors, copying](docs/video/preview.gif)](https://youtu.be/3009jpNMNmc)
 
-**[Download the whole video with sound](https://github.com/EWG4/WinnyRust/raw/main/docs/video/winnyrust.mp4)** (1 minute, 9 MB). [How the times were measured](docs/phase-21.md).
+**[Watch the whole video on YouTube](https://youtu.be/3009jpNMNmc)** (1 minute, with sound). [How the times were measured](docs/phase-21.md).
 
 ![The desktop](docs/images/desktop.png)
 
