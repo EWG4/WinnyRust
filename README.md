@@ -147,3 +147,8 @@ The programs are then in `dist\rs-shell`. `rs-shell-boot.exe --help` lists what 
 - Whether the anti-cheat of a game accepts another shell is up to that game.
 - `docs/` tells how it was made, phase by phase. `archive/` has programs that are not part of it any more.
 - The wallpaper and the icons of other programs in the pictures belong to their owners.
+
+## License
+
+[MIT](LICENSE). Not part of it: the wallpaper and the icons of other programs in the pictures, and the music in the
+video ("Future Tech Industrial" by GenZBeats, Pixabay Content License).
