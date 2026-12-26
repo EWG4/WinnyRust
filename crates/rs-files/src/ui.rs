@@ -38,10 +38,10 @@ use windows::{
         System::DataExchange::IsClipboardFormatAvailable,
         UI::{
             Input::KeyboardAndMouse::{
-                ReleaseCapture, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_D, VK_DELETE, VK_DOWN, VK_E,
-                VK_END, VK_ESCAPE, VK_F, VK_F2, VK_F3, VK_F4, VK_F5, VK_HOME, VK_L, VK_LEFT, VK_N,
-                VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_T, VK_TAB, VK_UP, VK_V, VK_W,
-                VK_X, VK_Z,
+                GetDoubleClickTime, ReleaseCapture, VIRTUAL_KEY, VK_A, VK_BACK, VK_C, VK_D,
+                VK_DELETE, VK_DOWN, VK_E, VK_END, VK_ESCAPE, VK_F, VK_F2, VK_F3, VK_F4, VK_F5,
+                VK_HOME, VK_L, VK_LEFT, VK_N, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+                VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X, VK_Z,
             },
             WindowsAndMessaging::{
                 KillTimer, PostMessageW, PostQuitMessage, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
@@ -235,6 +235,14 @@ pub struct Files {
     before_marquee: RefCell<std::collections::BTreeSet<usize>>,
     /// Where an item was pressed, until it is dragged or released.
     pressed: Cell<Option<(usize, (f32, f32))>>,
+    /// The drive, place or recent file that was clicked once. A second click opens it.
+    pub marked: Cell<Option<Id>>,
+    /// How often another location was opened, and the count at the first press of a double click.
+    steps: Cell<usize>,
+    pressed_at: Cell<usize>,
+    /// When a double click opened something. Those who press more often than twice do not want to
+    /// open whatever comes below the pointer.
+    entered: Cell<Option<Instant>>,
     /// A tab that has left the window and hangs on the pointer.
     pub torn: RefCell<Option<rs_ui::ghost::Ghost>>,
     pub drop_target: RefCell<Option<PathBuf>>,
@@ -363,6 +371,10 @@ impl Files {
             marquee: Cell::new(None),
             before_marquee: RefCell::default(),
             pressed: Cell::new(None),
+            marked: Cell::new(None),
+            steps: Cell::new(0),
+            pressed_at: Cell::new(0),
+            entered: Cell::new(None),
             torn: RefCell::default(),
             drop_target: RefCell::default(),
             title_zones: RefCell::default(),
@@ -438,6 +450,7 @@ impl Files {
             if entry.is_dir { folder(&entry.path, entry.name) } else { Side::File(entry) }
         }));
         rows.push(Side::Line);
+        rows.push(Side::Place(Location::Computer, "This PC".into()));
         let drives = self.drives.borrow();
         rows.extend(drives.iter().map(|drive| folder(&drive.path, drive.name.clone())));
         rows.push(Side::Line);
@@ -494,7 +507,7 @@ impl Files {
     }
 
     fn content(&self, tab: &Tab, list: Rect) -> f32 {
-        if tab.location == Location::Home {
+        if tab.location.is_overview() {
             self.content_height.get()
         } else {
             self.grid(tab, list).height()
@@ -540,7 +553,11 @@ impl Files {
 
     /// Asks for the contents of the current location.
     fn load(&self) {
+        const SLOW: Duration = Duration::from_millis(200);
         let Some(worker) = self.worker.get() else { return };
+        let started = Instant::now();
+        self.marked.set(None);
+        self.steps.set(self.steps.get() + 1);
         // Previews of other folders are not needed any more.
         self.icons.borrow_mut().retain(|key, _| !key.starts_with("pre|"));
         let location = self.with_tab(|tab| tab.location.clone());
@@ -553,10 +570,13 @@ impl Files {
         let _ = unsafe { SetWindowTextW(self.hwnd.get(), &HSTRING::from(location.title())) };
         self.reload(worker, location);
         self.start_watching();
+        if started.elapsed() > SLOW {
+            tracing::warn!(time = ?started.elapsed(), "the window had to wait");
+        }
     }
 
     fn reload(&self, worker: &Worker, location: Location) {
-        if location == Location::Home {
+        if location.is_overview() {
             worker.drives();
             worker.known();
         }
@@ -1462,6 +1482,35 @@ impl Files {
 
     // Mouse.
 
+    /// Goes to a place in the sidebar or on the home page, or opens a file there.
+    fn enter(&self, id: Id, button: Button) {
+        let go = |location: Location| {
+            if button == Button::Middle { self.new_tab(location) } else { self.open(location) }
+        };
+        match id {
+            Id::Place(index) => match self.sidebar().into_iter().nth(index) {
+                Some(Side::Place(location, _)) => go(location),
+                Some(Side::File(entry)) if button == Button::Left => self.open_file(entry.path),
+                _ => {}
+            },
+            Id::Usual(index) => {
+                if let Some((place, _)) = self.quick().into_iter().nth(index) {
+                    go(Location::Folder(place.path));
+                }
+            }
+            Id::Known(index) => match self.home_rows().into_iter().nth(index) {
+                Some(entry) if entry.is_dir => go(Location::Folder(entry.path)),
+                Some(entry) if button == Button::Left => self.open_file(entry.path),
+                _ => {}
+            },
+            Id::Drive(index) => {
+                let path = self.drives.borrow().get(index).map(|drive| drive.path.clone());
+                path.into_iter().for_each(|path| go(Location::Folder(path)));
+            }
+            _ => {}
+        }
+    }
+
     fn click(&self, id: Id, button: Button, at: (f32, f32)) {
         if button == Button::Right {
             return match id {
@@ -1507,26 +1556,11 @@ impl Files {
                 });
                 folder.into_iter().for_each(|path| self.new_tab(Location::Folder(path)));
             }
-            Id::Place(index) => match self.sidebar().into_iter().nth(index) {
-                Some(Side::Place(location, _)) => go(location),
-                Some(Side::File(entry)) if button == Button::Left => {
-                    self.open_file(entry.path);
+            // The left button opens these with a double click, see `press`.
+            Id::Place(_) | Id::Usual(_) | Id::Known(_) | Id::Drive(_) => {
+                if button == Button::Middle {
+                    self.enter(id, button);
                 }
-                _ => {}
-            },
-            Id::Usual(index) => {
-                if let Some((place, _)) = self.quick().into_iter().nth(index) {
-                    go(Location::Folder(place.path));
-                }
-            }
-            Id::Known(index) => match self.home_rows().into_iter().nth(index) {
-                Some(entry) if entry.is_dir => go(Location::Folder(entry.path)),
-                Some(entry) if button == Button::Left => self.open_file(entry.path),
-                _ => {}
-            },
-            Id::Drive(index) => {
-                let path = self.drives.borrow().get(index).map(|drive| drive.path.clone());
-                path.into_iter().for_each(|path| go(Location::Folder(path)));
             }
             Id::Crumb(index) => {
                 let crumb = self.with_tab(|tab| tab.location.crumbs().into_iter().nth(index));
@@ -1660,7 +1694,29 @@ impl Files {
             self.commit_rename();
         }
         let layout = self.window_layout();
+        // SAFETY: no arguments.
+        let limit = Duration::from_millis(unsafe { GetDoubleClickTime() }.into());
+        let hasty = self.entered.get().is_some_and(|entered| entered.elapsed() < limit);
+        // Both presses have to be in the same place, and not be left over from the one before.
+        let twice = count == 2 && self.pressed_at.get() == self.steps.get();
+        if count == 1 {
+            self.pressed_at.set(if hasty { usize::MAX } else { self.steps.get() });
+        }
+        if button == Button::Left {
+            self.marked.set(None);
+        }
         match id {
+            Some(id @ (Id::Place(_) | Id::Usual(_) | Id::Known(_) | Id::Drive(_)))
+                if button == Button::Left =>
+            {
+                self.focus.set(Focus::List);
+                if twice {
+                    self.enter(id, button);
+                    self.entered.set(Some(Instant::now()));
+                } else {
+                    self.marked.set(Some(id));
+                }
+            }
             Some(Id::Address) if button == Button::Left => {
                 if self.focus.replace(Focus::Address) == Focus::Address {
                     let x = at.0 - layout.address.x - 12.0;
@@ -1687,9 +1743,10 @@ impl Files {
                     self.change_tab(|tab| tab.choose(index, ctrl, shift));
                 }
                 if button == Button::Left {
-                    if count == 2 && !ctrl && !shift {
+                    if twice && !ctrl && !shift {
                         self.pressed.set(None);
                         self.open_selection();
+                        self.entered.set(Some(Instant::now()));
                     } else {
                         self.pressed.set(Some((index, at)));
                     }
@@ -2153,6 +2210,7 @@ pub fn run_message_loop_while_windows_exist() -> windows::core::Result<()> {
         }
         true.into()
     }
+    const PATIENCE: Duration = Duration::from_secs(30);
     let mut msg = MSG::default();
     let started = Instant::now();
     loop {
@@ -2164,8 +2222,8 @@ pub fn run_message_loop_while_windows_exist() -> windows::core::Result<()> {
                 Some(visible),
                 LPARAM(&raw mut count as isize),
             );
-            // The window needs a moment to appear.
-            if count == 0 && started.elapsed() > Duration::from_secs(3) {
+            // The window needs a moment to appear, and more if its drive sleeps.
+            if count == 0 && started.elapsed() > PATIENCE {
                 return Ok(());
             }
             let timer = windows::Win32::UI::WindowsAndMessaging::SetTimer(None, 0, 500, None);
@@ -2503,9 +2561,49 @@ mod tests {
         // Pinned folders are not shown twice.
         files.pinned.borrow_mut().push(music.path.clone());
         assert!(files.often().iter().all(|entry| entry.path != music.path));
+        // Once only marks it.
+        let press = |count| files.press(Some(Id::Place(first)), Button::Left, (0.0, 0.0), count);
+        press(1);
         files.click(Id::Place(first), Button::Left, (0.0, 0.0));
+        assert_ne!(files.with_tab(|tab| tab.location.clone()), known);
+        assert!(files.marked.get() == Some(Id::Place(first)));
+        press(2);
         assert_eq!(files.with_tab(|tab| tab.location.clone()), known);
+        assert!(files.marked.get().is_none());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn more_presses_than_two_do_not_go_further() {
+        let folder = sandbox("presses");
+        std::fs::create_dir_all(folder.join(r"Music\inside")).unwrap();
+        let files = files();
+        let window = window(&files, (1000, 600), 1.0);
+        files.open(Location::Folder(folder.clone()));
+        settle(&files, &window, 2);
+        let press = |count| files.press(Some(Id::Item(0)), Button::Left, (300.0, 200.0), count);
+        let place = || files.with_tab(|tab| tab.location.clone());
+        let music = Location::Folder(folder.join("Music"));
+        press(1);
+        press(2);
+        assert_eq!(place(), music);
+        settle(&files, &window, 2);
+        // Still from the same burst.
+        files.entered.set(Some(Instant::now()));
+        press(1);
+        press(2);
+        assert_eq!(place(), music);
+        // The first press was in another folder.
+        files.entered.set(None);
+        press(1);
+        files.steps.set(files.steps.get() + 1);
+        press(2);
+        assert_eq!(place(), music);
+        press(1);
+        press(2);
+        assert_eq!(place(), Location::Folder(folder.join(r"Music\inside")));
+        drop(window);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

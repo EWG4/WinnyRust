@@ -51,7 +51,7 @@ impl Files {
         let details = self.details.get() && area.w > 900.0;
         let right = if details { DETAILS } else { 0.0 };
         let mut list = rect(sidebar, top, area.w - sidebar - right - 8.0, height);
-        let is_home = self.with_tab(|tab| tab.location == Location::Home);
+        let is_home = self.with_tab(|tab| tab.location.is_overview());
         let header = (self.mode.get() == Mode::Details && !is_home).then(|| {
             let header = Rect { h: HEADER, ..list };
             list.y += HEADER;
@@ -94,7 +94,7 @@ impl Files {
             // A new folder rises into place.
             let new = p.spring_from(("enter", tab.location.address()), 0.0, 1.0, Feel::SMOOTH);
             p.faded(0.2 + 0.8 * new.clamp(0.0, 1.0), |p| match tab.location {
-                Location::Home => self.draw_home(p, tab, layout.list),
+                Location::Home | Location::Computer => self.draw_home(p, tab, layout.list),
                 _ => self.draw_list(p, tab, &layout),
             });
         });
@@ -262,7 +262,7 @@ impl Files {
             put(p, Id::Rename, '\u{E8AC}', "", count > 0 && !is_shell);
             put(p, Id::Delete, '\u{E74D}', "", count > 0 && !is_shell);
         }
-        if location != Location::Home {
+        if !location.is_overview() {
             put(p, Id::Sort, '\u{E8CB}', "Sort", true);
             put(p, Id::View, '\u{E8A9}', "View", true);
             if is_search {
@@ -311,6 +311,7 @@ impl Files {
                     }
                     Side::File(entry) => {
                         p.button(row, 15.0, Id::Place(index));
+                        self.mark(p, row, 15.0, Id::Place(index));
                         let icon = rect(row.x + 12.0, row.y, 18.0, row.h).middle(18.0, 18.0);
                         if let Some(image) = self.entry_icon(&entry, 48, false) {
                             p.icon(icon, &image, 1.0);
@@ -323,6 +324,7 @@ impl Files {
                     Side::Place(location, name) => (location, name),
                 };
                 p.button(row, 15.0, Id::Place(index));
+                self.mark(p, row, 15.0, Id::Place(index));
                 if location.folder().is_some() && location.folder() == target.as_deref() {
                     p.stroke(row, 15.0, theme::accent());
                 }
@@ -347,9 +349,18 @@ impl Files {
         self.sidebar_height.set(y + scroll - area.y + 8.0);
     }
 
+    /// It was clicked once.
+    fn mark(&self, p: &mut Painter<'_, Id>, area: Rect, radius: f32, id: Id) {
+        if self.marked.get() == Some(id) {
+            p.fill(area, radius, theme::accent().alpha(0.16));
+            p.stroke(area, radius, theme::accent().alpha(0.6));
+        }
+    }
+
     fn place_icon(&self, p: &mut Painter<'_, Id>, area: Rect, location: &Location) {
         match location {
             Location::Home => p.glyph(area, '\u{E80F}', area.w, theme::accent()),
+            Location::Computer => p.glyph(area, '\u{E7F4}', area.w, theme::accent()),
             Location::RecycleBin => p.glyph(area, '\u{E74D}', area.w, theme::muted()),
             Location::Search { .. } => p.glyph(area, '\u{E721}', area.w, theme::muted()),
             Location::Shell { name, .. } => {
@@ -384,15 +395,20 @@ impl Files {
                 let area = rect(inner.x + 4.0, y, inner.w, 32.0);
                 p.label(area, text, theme::SUBTITLE, theme::text(), Align::Left);
             };
-            heading(p, y, "Quick access");
-            y += 42.0;
-            let folders = self.quick();
+            // This PC has only the drives.
+            let is_home = tab.location == Location::Home;
+            if is_home {
+                heading(p, y, "Quick access");
+                y += 42.0;
+            }
+            let folders = if is_home { self.quick() } else { Vec::new() };
             for (index, (place, stays)) in folders.iter().enumerate() {
                 let (column, row) = (index as f32 % columns, (index as f32 / columns).floor());
                 let card =
                     rect(inner.x + column * width, y + row * 72.0, width, 72.0).inset(4.0, 4.0);
                 p.card(card, 18.0);
                 p.button(card, 18.0, Id::Usual(index));
+                self.mark(p, card, 18.0, Id::Usual(index));
                 if target.as_ref() == Some(&place.path) {
                     p.stroke(card, 18.0, theme::accent());
                 }
@@ -405,8 +421,10 @@ impl Files {
                 let text = card.skip_left(62.0).skip_right(if *stays { 32.0 } else { 8.0 });
                 p.label(text, &place.name, theme::STRONG, theme::text(), Align::Left);
             }
-            y += (folders.len() as f32 / columns).ceil() * 72.0 + 16.0;
-            y += self.draw_known(p, inner, y) + 16.0;
+            if is_home {
+                y += (folders.len() as f32 / columns).ceil() * 72.0 + 16.0;
+                y += self.draw_known(p, inner, y) + 16.0;
+            }
             heading(p, y, "Drives");
             y += 42.0;
             let drives = self.drives.borrow();
@@ -416,6 +434,7 @@ impl Files {
                     rect(inner.x + column * width, y + row * 92.0, width, 92.0).inset(4.0, 4.0);
                 p.card(card, 18.0);
                 p.button(card, 18.0, Id::Drive(index));
+                self.mark(p, card, 18.0, Id::Drive(index));
                 if target.as_ref() == Some(&drive.path) {
                     p.stroke(card, 18.0, theme::accent());
                 }
@@ -488,6 +507,7 @@ impl Files {
             let row = rect(area.x + 4.0, y, area.w - 8.0, 36.0);
             y += 37.0;
             p.button(row, 13.0, Id::Known(index));
+            self.mark(p, row, 13.0, Id::Known(index));
             let icon = rect(row.x + 12.0, row.y, 22.0, row.h).middle(20.0, 20.0);
             if entry.is_dir {
                 self.place_icon(p, icon, &Location::Folder(entry.path.clone()));
@@ -771,8 +791,12 @@ impl Files {
         });
         let [entry] = chosen.as_slice() else {
             self.forget_facts();
-            p.glyph(rect(inner.x, inner.y, inner.w, 110.0), '\u{E8B7}', 52.0, theme::accent());
-            let (title, text) = if chosen.is_empty() {
+            let computer = self.with_tab(|tab| tab.location == Location::Computer);
+            let glyph = if computer { '\u{E7F4}' } else { '\u{E8B7}' };
+            p.glyph(rect(inner.x, inner.y, inner.w, 110.0), glyph, 52.0, theme::accent());
+            let (title, text) = if computer {
+                (folder, format!("{} drives", self.drives.borrow().len()))
+            } else if chosen.is_empty() {
                 (folder, format!("{} items", self.with_tab(|tab| tab.entries.len())))
             } else {
                 let size = chosen.iter().filter(|entry| !entry.is_dir).map(|entry| entry.size);
@@ -960,7 +984,7 @@ impl Files {
                         text += &format!("  ({})", size_text(size));
                     }
                 }
-                if tab.location == Location::Home { String::new() } else { text }
+                if tab.location.is_overview() { String::new() } else { text }
             })
         };
         let color = if notice.is_some() { theme::attention() } else { theme::muted() };

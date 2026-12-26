@@ -1,0 +1,9 @@
+# Phase 22: double clicks, This PC, drives that sleep
+
+- **Double clicks.** Drives, places in the sidebar, quick access and recent files open with two clicks; one only marks
+  them. The second click counts only on the same thing in the same folder, so that nothing below the pointer is opened
+  by accident.
+- **This PC.** A page with all drives, in the sidebar and at the start of every path on a disk.
+- **Nobody waits for a drive.** The window looked for changes in a folder before it was shown, and all drives and
+  folders were read by one thread. Now every drive is asked by a thread of its own, and the window comes first. In the
+  VM, with a folder on a computer that does not answer: no window within 26 seconds before, 1.7 seconds now.

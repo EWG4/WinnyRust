@@ -1,6 +1,10 @@
 //! Notices when something changes in a folder.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use windows::{
     Win32::{
@@ -23,68 +27,79 @@ const QUIET: u32 = 250;
 
 /// Until dropped, `message` is posted with `serial` after changes.
 pub struct Watch {
-    stop: Handle,
-    thread: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<Event>,
 }
 
-struct Handle(HANDLE);
+/// Closed when neither the window nor the thread needs it any more.
+struct Event(HANDLE);
 
 // SAFETY: an event handle may be used from any thread.
-unsafe impl Send for Handle {}
+unsafe impl Send for Event {}
+// SAFETY: as above.
+unsafe impl Sync for Event {}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        // SAFETY: the event is ours, and this was the last one to use it.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
 
 impl Watch {
+    /// Never waits for the drive: a hard disk that sleeps takes many seconds to answer.
     pub fn start(folder: &Path, hwnd: HWND, message: u32, serial: usize) -> Option<Self> {
-        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_DIR_NAME
-            | FILE_NOTIFY_CHANGE_SIZE
-            | FILE_NOTIFY_CHANGE_LAST_WRITE
-            | FILE_NOTIFY_CHANGE_ATTRIBUTES;
-        // SAFETY: the string outlives the call. Both handles are closed once: the event by
-        // `Drop`, the notification by the thread.
-        let (stop, changes) = unsafe {
-            let changes = FindFirstChangeNotificationW(&HSTRING::from(folder), false, filter)
-                .inspect_err(|error| tracing::debug!(%error, "cannot watch this folder"))
-                .ok()?;
-            let stop = CreateEventW(None, true, false, None).ok()?;
-            (Handle(stop), Handle(changes))
-        };
-        let (signal, target) = (Handle(stop.0), hwnd.0 as isize);
-        let thread = std::thread::Builder::new()
+        // SAFETY: no pointers are passed.
+        let stop = Arc::new(Event(unsafe { CreateEventW(None, true, false, None) }.ok()?));
+        let (signal, target) = (Arc::clone(&stop), hwnd.0 as isize);
+        let folder = HSTRING::from(folder);
+        std::thread::Builder::new()
             .name("watch".into())
-            .spawn(move || {
-                let (signal, changes) = (signal, changes);
-                // SAFETY: both handles stay open while this thread runs: `Drop` waits for it.
-                unsafe {
-                    loop {
-                        let woken = WaitForMultipleObjects(&[signal.0, changes.0], false, INFINITE);
-                        if woken.0 != WAIT_OBJECT_0.0 + 1
-                            || WaitForSingleObject(signal.0, QUIET) == WAIT_OBJECT_0
-                        {
-                            break;
-                        }
-                        let window = HWND(target as *mut _);
-                        let _ = PostMessageW(Some(window), message, WPARAM(serial), LPARAM(0));
-                        if FindNextChangeNotification(changes.0).is_err() {
-                            break;
-                        }
-                    }
-                    let _ = FindCloseChangeNotification(changes.0);
-                }
-            })
+            .spawn(move || watch(&folder, &signal, target, message, serial))
             .ok()?;
-        Some(Self { stop, thread: Some(thread) })
+        Some(Self { stop })
+    }
+}
+
+fn watch(folder: &HSTRING, stop: &Event, target: isize, message: u32, serial: usize) {
+    /// If it took longer, something may have changed before anybody was watching.
+    const SLOW: Duration = Duration::from_millis(200);
+    let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_LAST_WRITE
+        | FILE_NOTIFY_CHANGE_ATTRIBUTES;
+    let started = Instant::now();
+    // SAFETY: the string outlives the call. The notification is closed once, below, and the event
+    // stays open as long as `stop` is borrowed.
+    unsafe {
+        let changes = match FindFirstChangeNotificationW(folder, false, filter) {
+            Ok(changes) => changes,
+            Err(error) => return tracing::debug!(%error, "cannot watch this folder"),
+        };
+        let post = || {
+            let _ = PostMessageW(Some(HWND(target as *mut _)), message, WPARAM(serial), LPARAM(0));
+        };
+        if started.elapsed() > SLOW && WaitForSingleObject(stop.0, 0) != WAIT_OBJECT_0 {
+            post();
+        }
+        loop {
+            let woken = WaitForMultipleObjects(&[stop.0, changes], false, INFINITE);
+            if woken.0 != WAIT_OBJECT_0.0 + 1 || WaitForSingleObject(stop.0, QUIET) == WAIT_OBJECT_0
+            {
+                break;
+            }
+            post();
+            if FindNextChangeNotification(changes).is_err() {
+                break;
+            }
+        }
+        let _ = FindCloseChangeNotification(changes);
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        // SAFETY: the event is ours and closed after the thread that uses it has ended.
-        unsafe {
-            let _ = SetEvent(self.stop.0);
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-            let _ = CloseHandle(self.stop.0);
-        }
+        // SAFETY: the event is open as long as we have it.
+        let _ = unsafe { SetEvent(self.stop.0) };
     }
 }

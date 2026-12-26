@@ -74,7 +74,7 @@ pub enum Input<Id> {
         at: Position,
         held: Option<Id>,
     },
-    /// `count` is 2 for the second press of a double click.
+    /// `count` is 2 for the second press of a double click, which is on the same thing.
     Press {
         id: Option<Id>,
         button: Button,
@@ -146,6 +146,7 @@ struct Host<V: View> {
     /// The held button, and what it was pressed on.
     held: RefCell<Option<(Button, Option<V::Id>)>>,
     last_press: Cell<(u32, Button, Position, u32)>,
+    last_pressed: RefCell<Option<V::Id>>,
     /// What a screen reader can say.
     nodes: Nodes,
 }
@@ -302,6 +303,7 @@ impl<V: View> ViewWindow<V> {
             hovered: RefCell::default(),
             held: RefCell::default(),
             last_press: Cell::new((0, Button::Left, (0.0, 0.0), 0)),
+            last_pressed: RefCell::new(None),
             nodes: Nodes::default(),
         });
         let margin = (edge.margin() * options.scale).round() as i32;
@@ -779,8 +781,11 @@ impl<V: View> Host<V> {
         } else {
             1
         };
-        self.last_press.set((now, button, at, count));
         let id = self.under(at);
+        // Something else may have come below the pointer since the first press.
+        let same = self.last_pressed.replace(id.clone()) == id;
+        let count = if same { count } else { 1 };
+        self.last_press.set((now, button, at, count));
         self.held.replace(Some((button, id.clone())));
         // SAFETY: our own live window. Sends messages back to us, so nothing is borrowed here.
         unsafe { SetCapture(hwnd) };

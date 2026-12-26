@@ -177,6 +177,11 @@ impl Files {
                 let drives = drives.iter().map(|drive| (drive.name.clone(), drive.path.clone()));
                 usual.chain(drives).map(|(name, path)| (name, Location::Folder(path))).collect()
             }
+            Location::Computer => {
+                let drives = self.drives.borrow();
+                let drives = drives.iter().map(|drive| (drive.name.clone(), drive.path.clone()));
+                drives.map(|(name, path)| (name, Location::Folder(path))).collect()
+            }
             Location::Folder(path) => {
                 let mut entries = entry::read(path, self.show_hidden.get()).unwrap_or_default();
                 entries.retain(|entry| entry.is_dir);

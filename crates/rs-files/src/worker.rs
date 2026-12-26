@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -62,8 +62,14 @@ pub enum Answer {
 }
 
 enum List {
-    Location { serial: usize, location: Location, show_hidden: bool },
-    Drives,
+    /// A search. Everything else is read on a thread of its own.
+    Location {
+        serial: usize,
+        location: Location,
+        show_hidden: bool,
+    },
+    /// No search is on screen any more.
+    Forget,
     Templates,
 }
 
@@ -89,9 +95,12 @@ struct Picture {
     kind: Option<(String, bool)>,
 }
 
-/// Three threads: neither a slow preview nor many shortcuts hold up opening the next folder.
+/// Several threads: neither a slow preview nor a sleeping drive holds up opening the next folder.
 pub struct Worker {
     lists: Sender<List>,
+    drives: Sender<()>,
+    /// Pictures of drives and usual folders.
+    places: Sender<Look>,
     notes: Sender<Note>,
     looks: Sender<Look>,
     post: Post,
@@ -163,17 +172,17 @@ impl Worker {
             let mut finder = rs_ipc::paths::names_file().ok().map(Finder::new);
             while let Ok(job) = list_jobs.recv() {
                 let alive = match job {
-                    List::Drives => sender.send(Answer::Drives(places::drives())),
+                    List::Forget => {
+                        if let Some(finder) = &mut finder {
+                            finder.forget();
+                        }
+                        true
+                    }
                     List::Templates => sender.send(Answer::Templates(newfiles::list())),
                     List::Location { serial, .. } if serial != newest.load(Ordering::Relaxed) => {
                         true // the user has already moved on
                     }
                     List::Location { serial, location, show_hidden } => {
-                        if !matches!(location, Location::Search { .. })
-                            && let Some(finder) = &mut finder
-                        {
-                            finder.forget();
-                        }
                         list(&sender, &newest, serial, &location, show_hidden, &mut finder)
                     }
                 };
@@ -182,65 +191,46 @@ impl Worker {
                 }
             }
         })?;
-        thread("pictures", move || {
-            let mut waiting: Vec<Look> = Vec::new();
-            let mut kinds = HashMap::new();
-            loop {
-                if waiting.is_empty() {
-                    let Ok(job) = picture_jobs.recv() else { break };
-                    waiting.push(job);
-                }
-                waiting.extend(picture_jobs.try_iter());
-                // The newest is what is on screen now.
-                let job = match waiting.pop() {
-                    Some(Look::Picture(job)) => job,
-                    Some(Look::Facts(entry, page)) => {
-                        post.send(Answer::Facts(facts::look(&entry, page)));
-                        continue;
-                    }
-                    None => continue,
-                };
-                if let Some((extension, is_dir)) = job.kind
-                    && !kinds.contains_key(&extension)
-                {
-                    let text = entry::kind_text(&extension, is_dir);
-                    kinds.insert(extension.clone(), ());
-                    post.send(Answer::Kind(extension, text));
-                }
-                let source = job.source.display().to_string();
-                let picture = if job.preview {
-                    image::thumbnail(&source, job.size)
-                } else {
-                    image::from_shell_item(&source, job.size)
-                };
-                // Some previews are far larger than asked for.
-                let picture = picture.ok().map(|picture| {
-                    let longest = picture.width.max(picture.height);
-                    if longest > job.size as usize * 3 / 2 {
-                        let (width, height) = picture.fitted(job.size as usize);
-                        picture.resize(width, height)
-                    } else {
-                        picture
-                    }
-                });
-                if !post.send(Answer::Icon(job.key, picture.map(Icon::from))) {
-                    break;
-                }
+        let (drives, drive_jobs) = mpsc::channel::<()>();
+        let reporter = post.clone();
+        thread("drives", move || {
+            let mut known = Vec::new();
+            while drive_jobs.recv().is_ok() {
+                // Several requests at once want the same.
+                drive_jobs.try_iter().for_each(drop);
+                known = places::drives(&known, &mut |now| _ = reporter.send(Answer::Drives(now)));
             }
         })?;
+        let (places, place_jobs) = mpsc::channel::<Look>();
+        let painter = post.clone();
+        thread("places", move || self::pictures(&place_jobs, &painter))?;
+        thread("pictures", move || self::pictures(&picture_jobs, &post))?;
+        let looks = pictures;
         let measuring = RefCell::default();
-        Ok((Self { lists, notes, looks: pictures, post: own, measuring, current }, results))
+        Ok((Self { lists, drives, places, notes, looks, post: own, measuring, current }, results))
     }
 
     /// Reads a location. Any earlier request that is not finished is dropped.
     pub fn list(&self, location: Location, show_hidden: bool) -> usize {
         let serial = self.current.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.lists.send(List::Location { serial, location, show_hidden });
+        if matches!(location, Location::Search { .. }) {
+            let _ = self.lists.send(List::Location { serial, location, show_hidden });
+            return serial;
+        }
+        let _ = self.lists.send(List::Forget);
+        // The one before may still be waiting for its drive.
+        let (post, newest) = (self.post.clone(), Arc::clone(&self.current));
+        let started = thread("folder", move || {
+            list(&post, &newest, serial, &location, show_hidden, &mut None);
+        });
+        if let Err(error) = started {
+            self.post.send(Answer::Listing { serial, entries: Err(error) });
+        }
         serial
     }
 
     pub fn drives(&self) {
-        let _ = self.lists.send(List::Drives);
+        let _ = self.drives.send(());
     }
 
     pub fn known(&self) {
@@ -293,7 +283,55 @@ impl Worker {
         kind: Option<(String, bool)>,
     ) {
         let source = source.to_owned();
-        let _ = self.looks.send(Look::Picture(Picture { key, source, size, preview, kind }));
+        let to = if key.starts_with("place|") { &self.places } else { &self.looks };
+        let _ = to.send(Look::Picture(Picture { key, source, size, preview, kind }));
+    }
+}
+
+/// Loads pictures until nobody wants any more.
+fn pictures(jobs: &Receiver<Look>, post: &Post) {
+    let mut waiting: Vec<Look> = Vec::new();
+    let mut kinds = HashSet::new();
+    loop {
+        if waiting.is_empty() {
+            let Ok(job) = jobs.recv() else { break };
+            waiting.push(job);
+        }
+        waiting.extend(jobs.try_iter());
+        // The newest is what is on screen now.
+        let job = match waiting.pop() {
+            Some(Look::Picture(job)) => job,
+            Some(Look::Facts(entry, page)) => {
+                post.send(Answer::Facts(facts::look(&entry, page)));
+                continue;
+            }
+            None => continue,
+        };
+        if let Some((extension, is_dir)) = job.kind
+            && kinds.insert(extension.clone())
+        {
+            let text = entry::kind_text(&extension, is_dir);
+            post.send(Answer::Kind(extension, text));
+        }
+        let source = job.source.display().to_string();
+        let picture = if job.preview {
+            image::thumbnail(&source, job.size)
+        } else {
+            image::from_shell_item(&source, job.size)
+        };
+        // Some previews are far larger than asked for.
+        let picture = picture.ok().map(|picture| {
+            let longest = picture.width.max(picture.height);
+            if longest > job.size as usize * 3 / 2 {
+                let (width, height) = picture.fitted(job.size as usize);
+                picture.resize(width, height)
+            } else {
+                picture
+            }
+        });
+        if !post.send(Answer::Icon(job.key, picture.map(Icon::from))) {
+            break;
+        }
     }
 }
 
@@ -306,7 +344,7 @@ fn list(
     finder: &mut Option<Finder>,
 ) -> bool {
     let entries = match location {
-        Location::Home => Ok(Vec::new()),
+        Location::Home | Location::Computer => Ok(Vec::new()),
         Location::Folder(path) => entry::read(path, show_hidden),
         Location::RecycleBin => ops::recycle_bin().map_err(std::io::Error::from),
         Location::Shell { name, .. } => shellspace::read(name).map_err(std::io::Error::from),
