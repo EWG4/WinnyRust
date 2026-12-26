@@ -17,3 +17,11 @@
   and asked for again behind it. Small and medium icons are smaller.
 - **Reading the names again.** When a journal has run over, a drive is read with the lowest priority for the drive, since
   the old names can be searched meanwhile.
+- **Rusty Player.** The media player has a new name and a new look. Windows' media engine now only plays the sound. The
+  pictures come from a source reader of our own (`rs-apps/src/film.rs`), whose decoder is asked for low latency and few
+  threads. Before, it kept pictures for each of 24 processors: 371 MB for a 1440p film, now about 80 MB. After 20
+  seconds of rest the decoder is given back. If a film comes out of order that way, it is opened again with more memory.
+- **Lighter windows.** Each window kept three pictures of itself. The glass, and the glass with its panes, are now kept
+  as runs of the same pixel (`rs-ui/src/packed.rs`). The frame itself is given back after two seconds without changes,
+  and everything when the window is minimized. Every pixel is as before. Maximized on 1920x1080: Files 13 MB instead of
+  35, Task Manager 28 instead of 43, Settings 8 instead of 30. Pictures of files make room for others.

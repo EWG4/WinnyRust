@@ -5,6 +5,8 @@
 
 use windows::Win32::Foundation::RECT;
 
+#[cfg(feature = "kit")]
+use crate::packed::Packed;
 use crate::{geometry::Color, image::Image, liquid};
 
 pub struct Canvas<'a> {
@@ -108,8 +110,9 @@ impl<'a> Canvas<'a> {
     }
 
     /// Starts a frame with a finished picture.
-    pub fn copy(&mut self, pixels: &[u32]) {
-        self.pixels.copy_from_slice(pixels);
+    #[cfg(feature = "kit")]
+    pub(crate) fn paste(&mut self, packed: &Packed) {
+        packed.copy_to(self.pixels);
     }
 
     /// Starts a frame with the same pixel everywhere.

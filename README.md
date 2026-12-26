@@ -70,9 +70,11 @@ Tabs, recent files and favorites, preview, and its own engines for searching and
 |---|---|
 | ![Alt+Tab](docs/images/switcher.png) | ![Places for a window](docs/images/layouts.png) |
 
-## Media player
+## Rusty Player
 
-![Media player](docs/images/media-player.png)
+Plays music and films. A 1440p film with 60 pictures a second takes about 80 MB of memory, a song about 20 MB.
+
+![Rusty Player](docs/images/rusty-player.png)
 
 ## Apps of Windows
 
@@ -137,7 +139,7 @@ The programs are then in `dist\rs-shell`. `rs-shell-boot.exe --help` lists what 
 | `rs-launcher` | Start, search and Win+R |
 | `rs-desktop` | Wallpaper and icons |
 | `rs-files`, `rs-settings`, `rs-tasks` | Files, settings, task manager |
-| `rs-apps` | Media player |
+| `rs-apps` | Rusty Player |
 
 ## Good to know
 

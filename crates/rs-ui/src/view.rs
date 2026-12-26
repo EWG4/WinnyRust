@@ -46,6 +46,7 @@ use crate::{
     liquid,
     monitor::Screen,
     motion::{self, Feel, Motion, is_settled},
+    packed::Packed,
     painter::{Baked, Cache, Painter, Zone},
     reader::{self, Nodes, Notes},
     surface::Surface,
@@ -154,7 +155,7 @@ struct Host<V: View> {
 /// The finished glass, for one place and size of the window.
 struct Material {
     place: RECT,
-    pixels: Vec<u32>,
+    pixels: Packed,
     /// The glass with the panes that never move, and what they were drawn for.
     baked: Baked,
 }
@@ -182,6 +183,12 @@ impl Opening {
 const MOTION_TIMER: usize = 0xE602;
 /// Windows rounds this up to its own clock, about 64 frames per second.
 const MOTION_INTERVAL: u32 = 10;
+/// When nothing has been drawn for a while, the frame is given back. Windows keeps what is on the
+/// screen, and the next frame is drawn from the start anyway.
+const REST_TIMER: usize = 0xE603;
+const REST: u32 = 2_000;
+/// Not worth it for fewer pixels than this.
+const LARGE: usize = 1 << 18;
 
 thread_local! {
     /// The shadow around each layered window, in pixels.
@@ -534,7 +541,8 @@ impl<V: View> Host<V> {
             // A window as large as the screen would only waste memory on nothing.
             let is_clear = self.edge == Edge::Clear;
             let size = (place.right - place.left) * (place.bottom - place.top);
-            let pixels = if is_clear { Vec::new() } else { vec![0; size as usize] };
+            let pixels =
+                if is_clear { Packed::default() } else { Packed::new(&vec![0; size as usize]) };
             self.glass.replace(Some(Material { place, pixels, baked: RefCell::default() }));
             return;
         }
@@ -565,6 +573,9 @@ impl<V: View> Host<V> {
                 render(&backdrop::desktop(Screen::at(middle).rect));
             }
         }
+        // While an edge is dragged, every picture is used only once.
+        let once = self.dragged.get();
+        let pixels = if once { Packed::Pixels(pixels) } else { Packed::new(&pixels) };
         self.glass.replace(Some(Material { place, pixels, baked: RefCell::default() }));
     }
 
@@ -580,6 +591,7 @@ impl<V: View> Host<V> {
         let (width, height) = (client.right as usize, client.bottom as usize);
         let margin = self.margin(hwnd);
         if client.right <= 2 * margin || client.bottom <= 2 * margin {
+            self.forget();
             return Ok(());
         }
         self.update_glass(
@@ -624,7 +636,7 @@ impl<V: View> Host<V> {
                 pressed: held.as_ref().and_then(|(_, id)| id.as_ref()),
                 scale,
                 size: (inner(client.right), inner(client.bottom)),
-                glass: glass.as_ref().map_or(&[], |glass| &glass.pixels),
+                glass: glass.as_ref().map(|glass| &glass.pixels),
                 baked: glass.as_ref().map(|glass| &glass.baked),
                 corner: (corner.x + margin, corner.y + margin),
                 motion: &mut motion,
@@ -645,6 +657,13 @@ impl<V: View> Host<V> {
             self.keep_moving(hwnd);
         }
         Ok(())
+    }
+
+    /// Everything that can be drawn again, for a window nobody sees.
+    fn forget(&self) {
+        self.surface.replace(None);
+        self.glass.replace(None);
+        self.cache.replace(Cache::default());
     }
 
     fn keep_moving(&self, hwnd: HWND) {
@@ -677,7 +696,8 @@ impl<V: View> Host<V> {
             let _ = unsafe { KillTimer(Some(hwnd), MOTION_TIMER) };
             return;
         }
-        let result = if content { self.frame(hwnd) } else { Ok(()) };
+        let is_gone = self.surface.borrow().is_none();
+        let result = if content || is_gone { self.frame(hwnd) } else { Ok(()) };
         if let Err(error) = result.and_then(|()| self.present(hwnd)) {
             tracing::error!(%error, "painting failed");
         }
@@ -709,6 +729,9 @@ impl<V: View> Host<V> {
             if self.edge == Edge::Clear && self.clock.get().is_none() {
                 // Windows keeps what is on the screen, so between two changes nobody needs it.
                 *whole = None;
+            } else if size.0 as usize * size.1 as usize > LARGE {
+                // SAFETY: our live window, and no callback. This starts the time anew.
+                unsafe { SetTimer(Some(hwnd), REST_TIMER, REST, None) };
             }
             return result;
         }
@@ -837,6 +860,9 @@ impl<V: View> WindowHandler for Host<V> {
                 (self.edge.margin() * self.scale.get()).round() as i32
             };
             MARGINS.with_borrow_mut(|margins| margins.insert(hwnd.0 as isize, margin));
+            if frame::is_minimized(hwnd) {
+                self.forget();
+            }
         }
         let recolored = msg == theme::changed_message();
         if recolored || (msg == WM_SETTINGCHANGE && l.0 != 0) {
@@ -853,6 +879,12 @@ impl<V: View> WindowHandler for Host<V> {
         }
         if msg == WM_TIMER && w.0 == MOTION_TIMER {
             self.move_on(hwnd);
+            return Some(LRESULT(0));
+        }
+        if msg == WM_TIMER && w.0 == REST_TIMER {
+            // SAFETY: `hwnd` is our live window.
+            let _ = unsafe { KillTimer(Some(hwnd), REST_TIMER) };
+            self.surface.replace(None);
             return Some(LRESULT(0));
         }
         if msg == WM_FADE {
@@ -907,6 +939,7 @@ impl<V: View> WindowHandler for Host<V> {
             }
             WM_EXITSIZEMOVE => {
                 self.dragged.set(false);
+                self.glass.replace(None);
                 request_repaint(hwnd);
                 return None;
             }
@@ -1041,5 +1074,70 @@ mod tests {
         let clicks = window.view().clicks.borrow();
         assert_eq!(*clicks, [(1, Button::Left), (1, Button::Left), (2, Button::Right)]);
         assert_eq!(window.view().doubles.get(), 1);
+    }
+    struct Large;
+
+    impl View for Large {
+        type Id = u32;
+
+        fn draw(&self, p: &mut Painter<'_, u32>) {
+            let area = p.area();
+            p.background_with("large", |p| {
+                p.well(rect(8.0, 46.0, 230.0, area.h - 54.0), 18.0, 0.2);
+                p.glass(rect(246.0, 46.0, area.w - 254.0, area.h - 54.0), 18.0, 0.3);
+            });
+        }
+
+        fn input(&self, _: HWND, _: Input<u32>) {}
+    }
+
+    /// `cargo test --release -p rs-ui -- --ignored --nocapture large_windows`
+    #[test]
+    #[ignore = "a measurement"]
+    fn large_windows() {
+        // SAFETY: COM for this test thread.
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+        let look = std::env::var("RS_OWN_LOOK").unwrap_or_default();
+        theme::apply(&rs_ipc::config::UiConfig::parse(&look).unwrap());
+        let options = ViewOptions {
+            class: "rs-ui-large",
+            title: "",
+            rect: RECT { left: 0, top: 0, right: 1920, bottom: 1030 },
+            scale: 1.0,
+            style: frame::STYLE,
+            ex_style: WS_EX_TOOLWINDOW,
+            edge: Edge::Window,
+        };
+        let window = ViewWindow::create(&options, Rc::new(Large)).unwrap();
+        let time = |what: &str, turns: u32, work: &dyn Fn()| {
+            let mut all: Vec<_> = (0..turns)
+                .map(|_| {
+                    let start = Instant::now();
+                    work();
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            all.sort_by(f64::total_cmp);
+            println!("{what}: {:.2} ms, slowest {:.2}", all[all.len() / 2], all[all.len() - 1]);
+        };
+        let host = &window.host;
+        time("first frame", 1, &|| host.frame(window.hwnd()).unwrap());
+        time("frame", 200, &|| host.frame(window.hwnd()).unwrap());
+        time("after moving", 30, &|| {
+            host.glass.replace(None);
+            host.frame(window.hwnd()).unwrap();
+        });
+        time("after a rest", 60, &|| {
+            host.surface.replace(None);
+            host.frame(window.hwnd()).unwrap();
+        });
+        let (_, _, pixels) = window.snapshot().unwrap();
+        let sum = pixels.iter().fold(7u64, |sum, p| sum.wrapping_mul(31).wrapping_add(*p as u64));
+        println!("looks {sum:x}");
     }
 }

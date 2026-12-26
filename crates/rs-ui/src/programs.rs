@@ -41,10 +41,10 @@ const fn program(
 
 pub const PROGRAMS: [Program; 1] = [program(
     "player",
-    "Media Player",
-    "music video audio songs film موسيقى فيديو",
+    "Rusty Player",
+    "media player music video audio songs film موسيقى فيديو",
     '\u{E768}',
-    (0xff8a3d, 0xd8412f),
+    (0xf28a4b, 0xb23a1a),
     &["microsoft.zunemusic", "microsoft.zunevideo", "mswindowsmusic:", "mswindowsvideo:"],
 )];
 

@@ -32,4 +32,21 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME rs-shell-x64.zip rs-shell-x64.zip.sha256 --title "rs-shell $env:GITHUB_REF_NAME" --notes "Extract the ZIP file and open install.exe. See the README for more."
+        run: |
+          # What is new in this version, and the older ones folded away below it.
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $parts = (Get-Content CHANGELOG.md -Raw -Encoding utf8) -split '(?m)^## ' | Select-Object -Skip 1
+          $own = $parts | Where-Object { ($_ -split '\r?\n')[0].Trim() -eq $version }
+          if (-not $own) { throw "CHANGELOG.md says nothing about $version" }
+          $older = $parts | Where-Object { $_ -ne $own } | ForEach-Object { "### $_" }
+          $text = @(
+            "## What is new"
+            ($own -split '\r?\n', 2)[1].Trim()
+            "## Install"
+            "Extract the ZIP file and open install.exe. Installed copies update themselves. See the README for more."
+            "<details><summary>Earlier versions</summary>"
+            ($older -join "`n").Trim()
+            "</details>"
+          ) -join "`n`n"
+          Set-Content notes.md $text -Encoding utf8
+          gh release create $env:GITHUB_REF_NAME rs-shell-x64.zip rs-shell-x64.zip.sha256 --title "WinnyRust $env:GITHUB_REF_NAME" --notes-file notes.md

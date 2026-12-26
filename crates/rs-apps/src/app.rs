@@ -11,7 +11,7 @@ use std::{
 use anyhow::Context;
 use rs_ui::{
     frame::{self, Control},
-    geometry::{Color, Rect, rect},
+    geometry::{Rect, rect},
     glass::Edge,
     monitor::{Screen, cursor},
     motion::Feel,
@@ -602,42 +602,6 @@ impl Scroll {
     }
 }
 
-/// A button with a sign, words, or both.
-pub fn button(p: &mut P<'_>, area: Rect, glyph: Option<char>, text: &str, id: Id) {
-    let color = p.plain(area, id, theme::text());
-    words(p, area, glyph, text, color);
-}
-
-/// The one that matters most.
-pub fn main_button(p: &mut P<'_>, area: Rect, glyph: Option<char>, text: &str, id: Id) {
-    let color = p.plain(area, id, theme::accent());
-    words(p, area, glyph, text, color);
-}
-
-fn words(p: &mut P<'_>, area: Rect, glyph: Option<char>, text: &str, color: Color) {
-    let kind = theme::CAPTION_STRONG;
-    let width = p.text_width(text, kind);
-    match glyph {
-        Some(glyph) if text.is_empty() => p.glyph(area, glyph, 14.0, color),
-        Some(glyph) => {
-            let all = width + 22.0;
-            let left = area.center().0 - all / 2.0;
-            p.glyph(rect(left, area.y, 14.0, area.h), glyph, 13.0, color);
-            p.label(rect(left + 22.0, area.y, width + 2.0, area.h), text, kind, color, Align::Left);
-        }
-        None => _ = p.label(area, text, kind, color, Align::Center),
-    }
-}
-
-/// A place at the side of a window for one of its pages.
-pub fn side_row(p: &mut P<'_>, area: Rect, glyph: char, text: &str, chosen: bool, id: Id) {
-    let light = p.spring(("side", id), f32::from(chosen), Feel::SMOOTH);
-    p.glass(area, 12.0, 0.9 * light);
-    p.button(area, 12.0, id);
-    p.glyph(rect(area.x + 8.0, area.y, 24.0, area.h), glyph, 15.0, theme::text());
-    p.label(area.skip_left(40.0).skip_right(8.0), text, theme::BODY, theme::text(), Align::Left);
-}
-
 /// In the middle, where there is nothing else to show.
 pub fn empty(p: &mut P<'_>, area: Rect, glyph: char, title: &str, text: &str) {
     let (x, y) = area.center();
@@ -692,7 +656,7 @@ pub fn picture<A: App>(app: A, name: &str, size: (f32, f32), scale: f32) -> Rc<A
     let frame = Frame {
         app: Rc::clone(&app),
         id: "player",
-        title: "Test",
+        title: programs::PROGRAMS[0].name,
         title_zones: RefCell::default(),
     };
     let options = ViewOptions {

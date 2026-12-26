@@ -107,10 +107,19 @@ fn tasks() -> Vec<Layer> {
     ]
 }
 
+/// An iron nut in the color of rust, which plays.
 fn player() -> Vec<Layer> {
+    let nut = |radius: f32| -> Vec<P> {
+        (0..6)
+            .map(|corner| (corner as f32 * 60.0 + 30.0).to_radians().sin_cos())
+            .map(|(sin, cos)| (cos * radius, sin * radius))
+            .collect()
+    };
+    let (outer, inner) = (nut(0.70), nut(0.52));
     vec![
-        layer(|p| disc(p, (0.0, 0.0), 0.88), 0xff9447, 0xee5a35),
-        plain(|p| polygon(p, &[(-0.22, -0.36), (0.40, 0.0), (-0.22, 0.36)], 0.09), 0xffffff),
+        layer(move |p| polygon(p, &outer, 0.24), 0xf59a56, 0xb8401c),
+        layer(move |p| polygon(p, &inner, 0.24), 0xe2683a, 0xa33413),
+        plain(|p| polygon(p, &[(-0.17, -0.29), (0.32, 0.0), (-0.17, 0.29)], 0.09), 0xfff3e6),
     ]
 }
 

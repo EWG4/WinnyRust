@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::image::Image;
 
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 struct Stored {

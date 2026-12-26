@@ -214,7 +214,9 @@ pub struct Files {
     pub drives: RefCell<Vec<Drive>>,
     /// Phones and cameras.
     pub devices: RefCell<Vec<Device>>,
-    icons: RefCell<HashMap<String, Option<Icon>>>,
+    /// With the frame in which they were last drawn.
+    icons: RefCell<HashMap<String, (Option<Icon>, u64)>>,
+    frame: Cell<u64>,
     /// File type names by extension.
     kinds: RefCell<HashMap<String, String>>,
     worker: OnceCell<Worker>,
@@ -359,6 +361,7 @@ impl Files {
             drives: RefCell::default(),
             devices: RefCell::default(),
             icons: RefCell::default(),
+            frame: Cell::default(),
             kinds: RefCell::default(),
             worker: OnceCell::new(),
             answers: OnceCell::new(),
@@ -481,14 +484,28 @@ impl Files {
 
     /// Requests the picture the first time it is on screen.
     pub fn icon(&self, key: &str, source: &Path, size: u32, preview: bool) -> Option<Icon> {
-        if let Some(known) = self.icons.borrow().get(key) {
+        let now = self.frame.get();
+        if let Some((known, used)) = self.icons.borrow_mut().get_mut(key) {
+            *used = now;
             return known.clone();
         }
-        self.icons.borrow_mut().insert(key.to_owned(), None);
+        self.icons.borrow_mut().insert(key.to_owned(), (None, now));
         if let Some(worker) = self.worker.get() {
             worker.picture(key.to_owned(), source, size, preview, None);
         }
         None
+    }
+
+    /// Large pictures add up, so those nobody looks at any more make room.
+    fn take_icon(&self, key: String, icon: Option<Icon>) {
+        const MOST: usize = 4 << 20; // pixels
+        let now = self.frame.get();
+        let mut icons = self.icons.borrow_mut();
+        icons.insert(key, (icon, now));
+        let pixels = |icon: &Option<Icon>| icon.as_ref().map_or(0, |icon| icon.image.pixels.len());
+        if icons.values().map(|(icon, _)| pixels(icon)).sum::<usize>() > MOST {
+            icons.retain(|_, (icon, used)| icon.is_none() || *used + 1 >= now);
+        }
     }
 
     pub fn kind(&self, entry: &Entry) -> String {
@@ -710,7 +727,7 @@ impl Files {
                 Answer::Total(total) => _ = self.total.replace(Some(total)),
                 Answer::Known(known) => _ = self.known.replace(known),
                 Answer::Templates(templates) => _ = self.templates.replace(templates),
-                Answer::Icon(key, icon) => _ = self.icons.borrow_mut().insert(key, icon),
+                Answer::Icon(key, icon) => self.take_icon(key, icon),
                 Answer::Kind(extension, text) => {
                     self.kinds.borrow_mut().insert(extension, text);
                 }
@@ -2339,6 +2356,7 @@ impl View for Files {
     type Id = Id;
 
     fn draw(&self, painter: &mut Painter<'_, Id>) {
+        self.frame.set(self.frame.get() + 1);
         self.draw_window(painter);
     }
 

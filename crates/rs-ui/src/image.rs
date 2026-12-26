@@ -25,7 +25,10 @@ use windows::{
             Memory::{GlobalLock, GlobalUnlock},
         },
         UI::{
-            Shell::{IShellItemImageFactory, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY},
+            Shell::{
+                IShellItemImageFactory, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+                SIIGBF_THUMBNAILONLY,
+            },
             WindowsAndMessaging::{
                 CreateIconIndirect, DI_NORMAL, DrawIconEx, GetIconInfo, HICON, ICONINFO,
             },
@@ -160,6 +163,11 @@ pub fn from_shell_item(name: &str, size: u32) -> windows::core::Result<Image> {
 /// A preview of the contents if there is one, otherwise the icon.
 pub fn thumbnail(name: &str, size: u32) -> windows::core::Result<Image> {
     shell_image(name, size, SIIGBF_BIGGERSIZEOK)
+}
+
+/// Only a picture of the contents, such as the cover of a song. Never an icon.
+pub fn cover(name: &str, size: u32) -> windows::core::Result<Image> {
+    shell_image(name, size, SIIGBF_THUMBNAILONLY)
 }
 
 fn shell_image(name: &str, size: u32, flags: SIIGBF) -> windows::core::Result<Image> {

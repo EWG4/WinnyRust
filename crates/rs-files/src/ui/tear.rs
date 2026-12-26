@@ -71,7 +71,7 @@ impl Files {
             let downloads = tab.location.folder().is_some_and(|path| self.is_downloads(path));
             let glyph = if downloads { places::DOWNLOAD } else { '\u{E8B7}' };
             let icon = self.icons.borrow().get(&format!("place|{}", tab.location.pack())).cloned();
-            (icon.flatten(), glyph, tab.location.title())
+            (icon.and_then(|(icon, _)| icon), glyph, tab.location.title())
         });
         match Ghost::new(icon, glyph, &title) {
             Ok(ghost) => _ = self.torn.replace(Some(ghost)),

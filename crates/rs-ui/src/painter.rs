@@ -16,6 +16,7 @@ use crate::{
     liquid,
     monitor::Screen,
     motion::{self, Feel, Motion},
+    packed::Packed,
     reader::Notes,
     text::{Mask, Text, Type},
     theme,
@@ -55,7 +56,7 @@ impl Cache {
 }
 
 /// A finished background, and the key it was drawn for.
-pub(crate) type Baked = RefCell<Option<(u64, Vec<u32>)>>;
+pub(crate) type Baked = RefCell<Option<(u64, Packed)>>;
 
 /// A place that reacts to the mouse.
 pub struct Zone<Id> {
@@ -84,7 +85,7 @@ pub struct Painter<'a, Id> {
     pub(crate) scale: f32,
     pub(crate) size: (f32, f32),
     /// What lies behind the content: glass and shadow.
-    pub(crate) glass: &'a [u32],
+    pub(crate) glass: Option<&'a Packed>,
     pub(crate) baked: Option<&'a Baked>,
     /// The top left corner of the content on the screen.
     pub(crate) corner: (i32, i32),
@@ -416,11 +417,11 @@ impl<Id: Clone + PartialEq + Hash> Painter<'_, Id> {
 
     /// The glass of the window. Comes first in every frame.
     pub fn background(&mut self) {
-        if self.glass.is_empty() {
+        match self.glass.filter(|glass| !glass.is_empty()) {
+            Some(glass) => self.canvas.paste(glass),
             // As good as invisible, but Windows lets the mouse through where nothing is at all.
-            return self.canvas.wipe(0x0100_0000);
+            None => self.canvas.wipe(0x0100_0000),
         }
-        self.canvas.copy(self.glass);
     }
 
     /// The glass together with large panes on it that rarely change. Draws those only when `key`
@@ -431,12 +432,12 @@ impl<Id: Clone + PartialEq + Hash> Painter<'_, Id> {
             && let Some((known, pixels)) = &*baked.borrow()
             && *known == key
         {
-            return self.canvas.copy(pixels);
+            return self.canvas.paste(pixels);
         }
         self.background();
         panes(self);
         if let Some(baked) = self.baked {
-            baked.replace(Some((key, self.canvas.pixels().to_vec())));
+            baked.replace(Some((key, Packed::like(self.glass, self.canvas.pixels()))));
         }
     }
 

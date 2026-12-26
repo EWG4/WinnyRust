@@ -45,6 +45,8 @@ pub mod monitor;
 #[cfg(feature = "kit")]
 pub mod motion;
 #[cfg(feature = "kit")]
+mod packed;
+#[cfg(feature = "kit")]
 pub mod painter;
 #[cfg(feature = "kit")]
 pub mod programs;

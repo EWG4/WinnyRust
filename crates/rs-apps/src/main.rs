@@ -4,6 +4,7 @@
 
 mod app;
 mod files;
+mod film;
 mod media;
 mod player;
 mod taskbar;
