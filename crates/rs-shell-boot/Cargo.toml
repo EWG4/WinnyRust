@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 rs-ipc.workspace = true
-rs-ui.workspace = true
+rs-ui = { workspace = true, features = ["kit"] }
 anyhow.workspace = true
 tracing.workspace = true
 

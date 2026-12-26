@@ -179,9 +179,21 @@ pub fn apply(ui: &UiConfig) {
 /// Reads the settings again.
 pub fn reload() {
     match Config::load() {
-        Ok(config) => apply(&config.ui),
+        Ok(config) => apply_all(&config),
         Err(error) => tracing::warn!(%error, "keeping the colors"),
     }
+}
+
+/// The colors, and the wallpaper that shines through the glass: while rs-shell is the shell, that
+/// is the one from our settings.
+pub fn apply_all(config: &Config) {
+    if !crate::shell::explorer_is_running() {
+        let color = config.desktop.color.map(|color| Color::rgb(color.0));
+        let picture = rs_ipc::slideshow::current(&config.desktop);
+        let picture = picture.or_else(|| config.desktop.wallpaper.clone());
+        crate::backdrop::choose_wallpaper(picture, color);
+    }
+    apply(&config.ui);
 }
 
 /// The message that tells every window of ours to look at the colors again.

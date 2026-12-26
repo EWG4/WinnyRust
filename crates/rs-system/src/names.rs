@@ -5,20 +5,25 @@
 //! be read without administrator rights, and gives the number of the folder for each change.
 
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
     io::{self, Write},
     mem::offset_of,
+    ops::Range,
+    os::windows::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant},
 };
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE},
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_NO_MORE_FILES, HANDLE},
         Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
@@ -41,22 +46,16 @@ use windows::{
     core::{HSTRING, w},
 };
 
-const MAGIC: &[u8; 8] = b"rsnames1";
+const MAGIC: &[u8; 8] = b"rsnames2";
+/// Some folders are missing in those, otherwise they are the same.
+const OLD_MAGIC: &[u8; 8] = b"rsnames1";
 /// The parent of the first folder of a drive.
 const NONE: u32 = u32::MAX;
 /// No name can have this sign in it.
 const END: u8 = b'\n';
 
-/// Folders that nobody looks for anything in, and that would double the size.
-const SKIPPED: [&str; 7] = [
-    "$Recycle.Bin",
-    "System Volume Information",
-    "WinSxS",
-    "servicing",
-    "$WinREAgent",
-    "$Extend",
-    "DriverStore",
-];
+/// Folders that hold nothing anybody could open.
+const SKIPPED: [&str; 3] = ["$Recycle.Bin", "System Volume Information", "$Extend"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Dir {
@@ -80,12 +79,40 @@ struct Volume {
     first: u32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Names {
     volumes: Vec<Volume>,
     dirs: Vec<Dir>,
     text: Vec<u8>,
+    /// Made of the rest, for searching. Not in the file.
+    map: Map,
+    /// Written by a version that left folders out: good enough until all drives are read again.
+    old: bool,
 }
+
+impl PartialEq for Names {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.volumes, &self.dirs, &self.text) == (&other.volumes, &other.dirs, &other.text)
+    }
+}
+
+impl Eq for Names {}
+
+#[derive(Debug, Clone, Default)]
+struct Map {
+    /// Where the pieces of the text begin, in this order, and whose they are: twice the position of
+    /// the folder, and one more if it is its own name. Pieces that are out of date stay in here.
+    places: Vec<(u32, u32)>,
+    /// For each folder [`HERE`], [`DULL`], and the number of its drive above that.
+    state: Vec<u8>,
+    ready: bool,
+}
+
+/// It is still there, and so are the folders above it.
+const HERE: u8 = 1;
+/// It belongs to programs.
+const DULL: u8 = 2;
+const DRIVE: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
@@ -121,9 +148,34 @@ struct Listing {
     dirs: Vec<(Vec<u8>, u64)>,
 }
 
-fn list(path: &str, buffer: &mut [u64]) -> windows::core::Result<Listing> {
+/// One thing in a folder, as NTFS has it in the list.
+#[derive(Debug, Clone, Copy)]
+pub struct Entry<'a> {
+    pub name: &'a [u16],
+    pub attributes: u32,
+    /// Its number on the drive. Files that were made together have numbers next to each other.
+    pub id: u64,
+    pub size: u64,
+}
+
+impl Entry<'_> {
+    pub fn is_dir(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+    }
+
+    /// A link, or something that is in the cloud.
+    pub fn is_link(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+    }
+}
+
+/// Calls `each` with everything in a folder. `buffer` is from [`buffer`].
+pub fn read_folder(
+    path: &str,
+    buffer: &mut [u64],
+    each: &mut dyn FnMut(Entry<'_>),
+) -> windows::core::Result<()> {
     let folder = open(path, (FILE_LIST_DIRECTORY | SYNCHRONIZE).0)?;
-    let mut listing = Listing::default();
     loop {
         // SAFETY: pointer and size describe the buffer, which is aligned to 8 bytes.
         let result = unsafe {
@@ -134,31 +186,27 @@ fn list(path: &str, buffer: &mut [u64]) -> windows::core::Result<Listing> {
                 size_of_val(buffer) as u32,
             )
         };
-        if result.is_err() {
-            // No more files.
-            return Ok(listing);
+        if let Err(error) = result {
+            let end = error.code() == ERROR_NO_MORE_FILES.to_hresult();
+            return if end { Ok(()) } else { Err(error) };
         }
         let mut at = buffer.as_ptr().cast::<u8>();
         loop {
             // SAFETY: Windows built a list inside the buffer: each entry says how far the next one
             // is, and its name follows the fixed part.
-            let (next, attributes, id, name) = unsafe {
+            let (next, entry) = unsafe {
                 let info = &*at.cast::<FILE_ID_BOTH_DIR_INFO>();
                 let name = at.add(offset_of!(FILE_ID_BOTH_DIR_INFO, FileName)).cast::<u16>();
-                let name = std::slice::from_raw_parts(name, info.FileNameLength as usize / 2);
-                (info.NextEntryOffset, info.FileAttributes, info.FileId as u64, name)
+                let entry = Entry {
+                    name: std::slice::from_raw_parts(name, info.FileNameLength as usize / 2),
+                    attributes: info.FileAttributes,
+                    id: info.FileId as u64,
+                    size: info.EndOfFile as u64,
+                };
+                (info.NextEntryOffset, entry)
             };
-            let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-            // Links could lead in circles.
-            let is_link = attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
-            if name != [46] && name != [46, 46] {
-                let name = String::from_utf16_lossy(name);
-                if !is_dir || is_link {
-                    listing.files.extend_from_slice(name.as_bytes());
-                    listing.files.push(END);
-                } else if !SKIPPED.iter().any(|skipped| skipped.eq_ignore_ascii_case(&name)) {
-                    listing.dirs.push((name.into_bytes(), id));
-                }
+            if entry.name != [46] && entry.name != [46, 46] {
+                each(entry);
             }
             if next == 0 {
                 break;
@@ -169,7 +217,26 @@ fn list(path: &str, buffer: &mut [u64]) -> windows::core::Result<Listing> {
     }
 }
 
-fn buffer() -> Vec<u64> {
+fn list(path: &str, buffer: &mut [u64]) -> windows::core::Result<Listing> {
+    let mut listing = Listing::default();
+    let result = read_folder(path, buffer, &mut |entry| {
+        let name = String::from_utf16_lossy(entry.name);
+        // Links could lead in circles.
+        if !entry.is_dir() || entry.is_link() {
+            listing.files.extend_from_slice(name.as_bytes());
+            listing.files.push(END);
+        } else if !SKIPPED.iter().any(|skipped| skipped.eq_ignore_ascii_case(&name)) {
+            listing.dirs.push((name.into_bytes(), entry.id));
+        }
+    });
+    // What was read before something went wrong is still true.
+    let nothing = listing.files.is_empty() && listing.dirs.is_empty();
+    result.or_else(|error| if nothing { Err(error) } else { Ok(()) })?;
+    Ok(listing)
+}
+
+/// Room for [`read_folder`].
+pub fn buffer() -> Vec<u64> {
     vec![0; 16 * 1024]
 }
 
@@ -386,12 +453,30 @@ impl Names {
         (start, text.len() as u32)
     }
 
+    /// Text only grows at its end, so the places stay in order.
+    fn set_files(&mut self, index: u32, files: &[u8]) {
+        let part = self.add_text(files);
+        self.dirs[index as usize].files = part;
+        if self.map.ready && part.1 > 0 {
+            self.map.places.push((part.0, index << 1));
+        }
+    }
+
+    fn set_name(&mut self, index: u32, name: &[u8]) {
+        let part = self.add_text(name);
+        self.dirs[index as usize].name = part;
+        if self.map.ready {
+            self.map.places.push((part.0, index << 1 | 1));
+        }
+    }
+
     fn part(&self, (start, length): (u32, u32)) -> &[u8] {
         self.text.get(start as usize..(start + length) as usize).unwrap_or_default()
     }
 
     /// Takes over the folders of a crawl that has started at our end.
     fn append(&mut self, other: Names) {
+        self.map = Map::default();
         let shift = self.text.len() as u32;
         self.text.extend(other.text);
         self.dirs.extend(other.dirs.into_iter().map(|dir| Dir {
@@ -408,6 +493,7 @@ impl Names {
         names
     }
 
+    /// What was known about them is replaced.
     fn read_drives(&mut self, roots: &[String]) {
         let parts: Vec<(Volume, Names)> = std::thread::scope(|scope| {
             let work: Vec<_> = roots
@@ -417,7 +503,7 @@ impl Names {
                         // The journal first, so that nothing is missed in the meantime.
                         let state = open_volume(root).ok().and_then(|volume| journal(&volume));
                         let (journal, next) = state.unwrap_or_default();
-                        let threads = if has_heads(root) { 2 } else { 8 };
+                        let threads = if has_heads(root) { 4 } else { 16 };
                         let first = Dir { parent: NONE, id: 0, name: (0, 0), files: (0, 0) };
                         let name = root.trim_end_matches('\\').as_bytes().to_vec();
                         let found = Crawl::run(vec![(first, root.clone(), name)], 0, threads);
@@ -427,6 +513,9 @@ impl Names {
                 .collect();
             work.into_iter().filter_map(|thread| thread.join().ok()).collect()
         });
+        if self.volumes.iter().any(|volume| roots.contains(&volume.root)) {
+            *self = self.compact(roots);
+        }
         for (mut volume, mut part) in parts {
             volume.first = self.dirs.len() as u32;
             for dir in &mut part.dirs {
@@ -439,101 +528,68 @@ impl Names {
         }
     }
 
-    /// Catches up with what has changed. Returns the drives that have to be read again, because
-    /// they have no journal or it no longer goes back far enough, and whether anything is new.
+    /// Catches up with what has changed, however long it takes. Returns the drives that have to be
+    /// read again, because they have no journal or it no longer goes back far enough, and whether
+    /// anything is new.
     pub fn update(&mut self) -> (Vec<String>, bool) {
-        let mut lost = Vec::new();
-        let mut any = false;
-        for index in 0..self.volumes.len() {
-            let volume = self.volumes[index].clone();
-            let news = (volume.journal != 0).then(|| {
-                let handle = open_volume(&volume.root).ok()?;
-                let (id, _) = journal(&handle)?;
-                (id == volume.journal).then(|| changes(&handle, id, volume.next)).flatten()
-            });
-            match news.flatten() {
-                Some((changed, next)) => {
-                    any |= self.read_again(index, &changed);
-                    self.volumes[index].next = next;
-                }
-                None => lost.push(volume.root),
-            }
-        }
-        (lost, any)
+        let mut catch_up = CatchUp::begin(self);
+        catch_up.finish(self);
+        (std::mem::take(&mut catch_up.lost), catch_up.any)
     }
 
-    fn read_again(&mut self, volume: usize, changed: &[u64]) -> bool {
-        if changed.is_empty() {
-            return false;
+    /// Makes what searching needs. Until then every search makes it for itself.
+    pub fn prepare(&mut self) {
+        if !self.map.ready {
+            self.map = self.make_map();
         }
-        let first = self.volumes[volume].first as usize;
-        // New folders of any drive are at the end, so their drive is that of their parents.
-        let own = |mut index: usize| {
-            while index != first {
-                match self.dirs[index].parent {
-                    NONE | GONE => return false,
-                    parent => index = parent as usize,
+    }
+
+    fn make_map(&self) -> Map {
+        let mut places = Vec::with_capacity(2 * self.dirs.len());
+        for (index, dir) in self.dirs.iter().enumerate() {
+            let owner = (index as u32) << 1;
+            places.push((dir.name.0, owner | 1));
+            if dir.files.1 > 0 {
+                places.push((dir.files.0, owner));
+            }
+        }
+        // Mostly in order already, which this kind of sorting makes use of.
+        places.sort();
+        Map { places, state: self.states(), ready: true }
+    }
+
+    fn states(&self) -> Vec<u8> {
+        const UNKNOWN: u8 = 0xff;
+        let mut state = vec![UNKNOWN; self.dirs.len()];
+        let mut chain = Vec::new();
+        for index in 0..self.dirs.len() {
+            let mut at = index;
+            chain.clear();
+            while state[at] == UNKNOWN && chain.len() <= 512 {
+                chain.push(at);
+                match self.dirs[at].parent {
+                    NONE | GONE => break,
+                    parent => at = (parent as usize).min(self.dirs.len() - 1),
                 }
             }
-            true
-        };
-        let mut known: HashMap<u64, u32> = (first..self.dirs.len())
-            .filter(|&index| own(index))
-            .map(|index| (self.dirs[index].id, index as u32))
-            .collect();
-        // The first folder has a number that never changes.
-        const ROOT: u64 = 5;
-        let is_root = |id: u64| id & 0xffff_ffff_ffff == ROOT;
-        let mut buffer = buffer();
-        let mut fresh = Vec::new();
-        for id in changed {
-            let index = if is_root(*id) { Some(first as u32) } else { known.get(id).copied() };
-            let Some(index) = index else { continue };
-            let Some(path) = self.path(index as usize) else { continue };
-            let Ok(listing) = list(&path, &mut buffer) else {
-                self.dirs[index as usize].files = (0, 0);
-                continue;
-            };
-            let files = self.add_text(&listing.files);
-            self.dirs[index as usize].files = files;
-            for (name, id) in listing.dirs {
-                match known.get(&id) {
-                    // Another folder that is new has it as well: one of them is out of date.
-                    Some(&NONE) => {}
-                    // It was here, or came from elsewhere, with everything inside.
-                    Some(&child) => {
-                        if self.part(self.dirs[child as usize].name) != name.as_slice() {
-                            self.dirs[child as usize].name = self.add_text(&name);
-                        }
-                        self.dirs[child as usize].parent = index;
+            for &at in chain.iter().rev() {
+                state[at] = match self.dirs[at].parent {
+                    GONE => 0,
+                    NONE => {
+                        let is_first = |volume: &Volume| volume.first as usize == at;
+                        let drive = self.volumes.iter().position(is_first).unwrap_or(0);
+                        HERE | (drive as u8) << DRIVE
                     }
-                    None => {
-                        let dir = Dir { parent: index, id, name: (0, 0), files: (0, 0) };
-                        fresh.push((dir, join(&path, &name), name));
-                        known.insert(id, NONE);
-                    }
-                }
+                    parent => match state[parent as usize] {
+                        UNKNOWN => 0,
+                        above if above & HERE == 0 => 0,
+                        above if is_dull(self.part(self.dirs[at].name)) => above | DULL,
+                        above => above,
+                    },
+                };
             }
         }
-        // Folders that are gone: their parent no longer has them.
-        let parents: std::collections::HashSet<u32> = changed
-            .iter()
-            .filter_map(|id| if is_root(*id) { Some(first as u32) } else { known.get(id).copied() })
-            .collect();
-        for index in first..self.dirs.len() {
-            let dir = self.dirs[index];
-            if parents.contains(&dir.parent)
-                && let Some(path) = self.path(index)
-                && !Path::new(&path).is_dir()
-            {
-                self.dirs[index].parent = GONE;
-            }
-        }
-        if !fresh.is_empty() {
-            let more = Crawl::run(fresh, self.dirs.len() as u32, 2);
-            self.append(more);
-        }
-        true
+        state
     }
 
     /// `None` if it or a folder above it is gone.
@@ -626,71 +682,52 @@ impl Names {
         most: usize,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Vec<Match> {
+        /// Below this another thread costs more than it brings.
+        const WORTH_IT: usize = 1 << 20;
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
         // The longest one is the rarest.
         let Some(rare) = words.iter().copied().max_by_key(|word| word.len()) else {
             return Vec::new();
         };
-        if rare.is_empty() || self.dirs.is_empty() {
+        if rare.is_empty() || self.dirs.is_empty() || most == 0 {
             return Vec::new();
         }
+        let map =
+            if self.map.ready { Cow::Borrowed(&self.map) } else { Cow::Owned(self.make_map()) };
         let below = below.map(|path| path.display().to_string().to_lowercase());
-        let state = self.reach(below.as_deref());
-        let threads = std::thread::available_parallelism().map_or(4, |count| count.get().min(8));
-        let share = self.dirs.len().div_ceil(threads);
-        let mut found: Vec<(u32, usize, u32, &[u8], bool)> = std::thread::scope(|scope| {
-            let work: Vec<_> = self
-                .dirs
-                .chunks(share)
-                .enumerate()
-                .map(|(chunk, dirs)| {
-                    let (words, state) = (&words, &state);
-                    scope.spawn(move || {
-                        let mut found = Vec::new();
-                        for (at, dir) in dirs.iter().enumerate() {
-                            let index = chunk * share + at;
-                            if at % 4096 == 0 && cancelled() {
-                                return found;
-                            }
-                            let Some(dull) = state[index] else { continue };
-                            let mut add = |name: &'_ [u8], start: u32, is_dir: bool| {
-                                if words.iter().all(|word| position(name, word).is_some()) {
-                                    let rank = rank(name, words) + dull;
-                                    found.push((rank, name.len(), start, index as u32, is_dir));
-                                }
-                            };
-                            // Not the folder itself that is searched in.
-                            if dir.parent != NONE && state[dir.parent as usize].is_some() {
-                                add(self.part(dir.name), dir.name.0, true);
-                            }
-                            let files = self.part(dir.files);
-                            let mut from = 0;
-                            while let Some(hit) = position(&files[from..], rare) {
-                                let hit = from + hit;
-                                let start = files[..hit]
-                                    .iter()
-                                    .rposition(|byte| *byte == END)
-                                    .map_or(0, |at| at + 1);
-                                let end = files[hit..]
-                                    .iter()
-                                    .position(|byte| *byte == END)
-                                    .map_or(files.len(), |at| hit + at);
-                                let place = dir.files.0 + start as u32;
-                                add(&files[start..end], place, false);
-                                from = end;
-                            }
-                        }
-                        found
-                    })
+        let inside = below.map(|below| self.below(&below, &map.state));
+        let work = Work {
+            names: self,
+            places: &map.places,
+            state: inside.as_deref().unwrap_or(&map.state),
+            words: &words,
+            needle: Needle::new(rare),
+            most,
+            cancelled,
+        };
+        let threads = std::thread::available_parallelism().map_or(4, |count| count.get().min(12));
+        let threads = threads.min(self.text.len() / WORTH_IT + 1);
+        // The same amount of text for everybody.
+        let border = |part: usize| {
+            let at = (self.text.len() as u64 * part as u64 / threads as u64) as u32;
+            map.places.partition_point(|(start, _)| *start < at)
+        };
+        let part = |part: usize| {
+            let end = if part + 1 == threads { map.places.len() } else { border(part + 1) };
+            border(part)..end
+        };
+        let mut found = std::thread::scope(|scope| {
+            let others: Vec<_> = (1..threads)
+                .map(|index| {
+                    let (work, range) = (&work, part(index));
+                    scope.spawn(move || work.run(range))
                 })
                 .collect();
-            work.into_iter()
-                .filter_map(|thread| thread.join().ok())
-                .flatten()
-                .map(|(rank, length, start, index, is_dir)| {
-                    (rank, length, index, self.part((start, length as u32)), is_dir)
-                })
-                .collect()
+            let mut found = work.run(part(0));
+            for thread in others {
+                found.extend(thread.join().unwrap_or_default());
+            }
+            found
         });
         if cancelled() {
             return Vec::new();
@@ -702,41 +739,29 @@ impl Names {
         found.sort_unstable();
         found
             .into_iter()
-            .filter_map(|(rank, _, index, name, is_dir)| {
-                let folder = self.path(index as usize)?;
-                let path = if is_dir { folder } else { join(&folder, name) };
-                Some(Match { path: path.into(), is_dir, rank })
+            .filter_map(|hit| {
+                let folder = self.path(hit.folder as usize)?;
+                let name = self.part((hit.start, hit.length));
+                let path = if hit.is_dir { folder } else { join(&folder, name) };
+                Some(Match { path: path.into(), is_dir: hit.is_dir, rank: hit.rank })
             })
             .collect()
     }
 
-    /// For each folder: `None` if it is gone or elsewhere, otherwise how much worse a hit in it is
-    /// because the folder belongs to programs.
-    fn reach(&self, below: Option<&str>) -> Vec<Option<u32>> {
-        const DULL: [&str; 9] = [
-            "windows",
-            "program files",
-            "program files (x86)",
-            "programdata",
-            "appdata",
-            "node_modules",
-            "__pycache__",
-            "target",
-            "site-packages",
-        ];
-        const UNKNOWN: u8 = 0;
-        const AWAY: u8 = 1;
-        // Bit 1: known. Bit 2: inside. Bit 3: dull.
-        let mut state = vec![UNKNOWN; self.dirs.len()];
-        // The parts of the folder that is searched in, one after the other.
-        let wanted: Vec<&str> =
-            below.map_or(Vec::new(), |path| path.trim_end_matches('\\').split('\\').collect());
-        let mut depth = vec![0u16; self.dirs.len()];
+    /// Like the states of all folders, but only those below this one are here.
+    fn below(&self, below: &str, state: &[u8]) -> Vec<u8> {
+        const UNKNOWN: u16 = u16::MAX;
+        /// On no way that leads there.
+        const AWAY: u16 = u16::MAX - 1;
+        const INSIDE: u16 = u16::MAX - 2;
+        let wanted: Vec<&str> = below.trim_end_matches('\\').split('\\').collect();
+        // How many parts of the way are done, or one of the above.
+        let mut way = vec![UNKNOWN; self.dirs.len()];
         let mut chain = Vec::new();
         for index in 0..self.dirs.len() {
             let mut at = index;
             chain.clear();
-            while state[at] == UNKNOWN && chain.len() <= 512 {
+            while way[at] == UNKNOWN && chain.len() <= 512 {
                 chain.push(at);
                 match self.dirs[at].parent {
                     NONE | GONE => break,
@@ -744,41 +769,31 @@ impl Names {
                 }
             }
             for &at in chain.iter().rev() {
-                let dir = self.dirs[at];
-                let name = String::from_utf8_lossy(self.part(dir.name)).to_lowercase();
-                let (above, level) = match dir.parent {
-                    GONE => {
-                        state[at] = AWAY;
-                        continue;
-                    }
-                    NONE => (if wanted.is_empty() { 3 } else { 5 }, 0),
-                    parent => (state[parent as usize], depth[parent as usize] + 1),
+                let above = match self.dirs[at].parent {
+                    GONE => AWAY,
+                    NONE => 0,
+                    parent => way[parent as usize],
                 };
-                depth[at] = level;
-                state[at] = if above == AWAY {
-                    AWAY
-                } else if above & 2 != 0 {
-                    // Inside already.
-                    let dull = DULL.contains(&name.as_str()) || name.starts_with(['.', '$']);
-                    above | if dull { 8 } else { 0 }
-                } else {
-                    // On the way there.
-                    match wanted.get(level as usize) {
-                        Some(part) if *part == name => {
-                            if level as usize + 1 == wanted.len() {
-                                3
-                            } else {
-                                5
-                            }
+                way[at] = match above {
+                    AWAY | UNKNOWN => AWAY,
+                    INSIDE => INSIDE,
+                    done => {
+                        let name = String::from_utf8_lossy(self.part(self.dirs[at].name));
+                        let fits = wanted.get(done as usize).is_some_and(|part| {
+                            part.eq_ignore_ascii_case(&name) || **part == *name.to_lowercase()
+                        });
+                        match done + 1 {
+                            _ if !fits => AWAY,
+                            all if all as usize == wanted.len() => INSIDE,
+                            some => some,
                         }
-                        _ => AWAY,
                     }
                 };
             }
         }
-        state
-            .into_iter()
-            .map(|state| (state & 2 != 0).then_some(if state & 8 != 0 { 10 } else { 0 }))
+        way.into_iter()
+            .zip(state)
+            .map(|(way, state)| if way == INSIDE { *state } else { 0 })
             .collect()
     }
 
@@ -810,12 +825,39 @@ impl Names {
     }
 
     pub fn load(file: &Path) -> io::Result<Self> {
-        let bytes = std::fs::read(file)?;
-        Self::parse(&bytes).ok_or_else(|| io::ErrorKind::InvalidData.into())
+        const THREADS: usize = 6;
+        let file = std::fs::File::open(file)?;
+        let mut bytes = vec![0u8; usize::try_from(file.metadata()?.len()).unwrap_or(0)];
+        let share = bytes.len().div_ceil(THREADS).max(1 << 20);
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = bytes
+                .chunks_mut(share)
+                .enumerate()
+                .map(|(index, mut part)| {
+                    let (file, mut at) = (&file, (index * share) as u64);
+                    scope.spawn(move || {
+                        while !part.is_empty() {
+                            let length = file.seek_read(part, at)?;
+                            if length == 0 {
+                                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                            }
+                            part = &mut part[length..];
+                            at += length as u64;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            parts.into_iter().try_for_each(|part| {
+                part.join().unwrap_or_else(|_| Err(io::ErrorKind::Other.into()))
+            })
+        })?;
+        Self::parse(bytes).ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
 
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        let mut rest = bytes.strip_prefix(MAGIC)?;
+    fn parse(mut bytes: Vec<u8>) -> Option<Self> {
+        let old = bytes.starts_with(OLD_MAGIC);
+        let mut rest = bytes.strip_prefix(if old { OLD_MAGIC } else { MAGIC })?;
         fn take<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
             let (part, after) = rest.split_first_chunk::<N>()?;
             *rest = after;
@@ -831,7 +873,7 @@ impl Names {
         if rest.len() != size {
             return None;
         }
-        let mut names = Self { dirs: Vec::with_capacity(dirs), ..Self::default() };
+        let mut names = Self { dirs: Vec::with_capacity(dirs), old, ..Self::default() };
         for _ in 0..volumes {
             let [letter] = take::<1>(&mut rest)?;
             names.volumes.push(Volume {
@@ -852,7 +894,10 @@ impl Names {
             }
             names.dirs.push(dir);
         }
-        names.text = rest.to_vec();
+        // The text stays where it is, only what was before it goes.
+        let before = bytes.len() - text;
+        bytes.drain(..before);
+        names.text = bytes;
         Some(names)
     }
 
@@ -864,53 +909,557 @@ impl Names {
     }
 }
 
+/// A hit, in the order in which they are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Hit {
+    rank: u32,
+    length: u32,
+    folder: u32,
+    start: u32,
+    is_dir: bool,
+}
+
+/// One search, shared by the threads that do it.
+struct Work<'a> {
+    names: &'a Names,
+    places: &'a [(u32, u32)],
+    state: &'a [u8],
+    words: &'a [&'a [u8]],
+    needle: Needle<'a>,
+    most: usize,
+    cancelled: &'a (dyn Fn() -> bool + Sync),
+}
+
+impl Work<'_> {
+    /// Looks through these pieces of the text.
+    fn run(&self, range: Range<usize>) -> Vec<Hit> {
+        let text = self.names.text.as_slice();
+        let Some(&(mut at, _)) = self.places.get(range.start) else { return Vec::new() };
+        let begin =
+            |place: usize| self.places.get(place).map_or(text.len() as u32, |place| place.0);
+        let end = begin(range.end) as usize;
+        let mut place = range.start;
+        let mut found: Vec<Hit> = Vec::new();
+        // Whatever is not better than this is not wanted any more.
+        let mut limit: Option<Hit> = None;
+        let mut count = 0u32;
+        while let Some(hit) = self.needle.find(text, at as usize, end) {
+            count += 1;
+            if count.is_multiple_of(4096) && (self.cancelled)() {
+                return Vec::new();
+            }
+            while place + 1 < range.end && self.places[place + 1].0 as usize <= hit {
+                place += 1;
+            }
+            let (start, owner) = self.places[place];
+            let index = owner >> 1;
+            let dir = &self.names.dirs[index as usize];
+            let is_dir = owner & 1 != 0;
+            let (first, length) = if is_dir { dir.name } else { dir.files };
+            let last = (first + length) as usize;
+            // The name of a folder counts as something in the folder above.
+            let owner = if is_dir { dir.parent } else { index };
+            let state = self.state.get(owner as usize).copied().unwrap_or(0);
+            if first != start || hit + self.needle.word.len() > last || state & HERE == 0 {
+                at = begin(place + 1).max(hit as u32 + 1);
+                continue;
+            }
+            let (from, to) = if is_dir {
+                at = last as u32;
+                (first as usize, last)
+            } else {
+                let from = text[first as usize..hit].iter().rposition(|byte| *byte == END);
+                let from = from.map_or(first as usize, |at| first as usize + at + 1);
+                let to = text[hit..last].iter().position(|byte| *byte == END);
+                let to = to.map_or(last, |length| hit + length);
+                at = to as u32;
+                (from, to)
+            };
+            let name = &text[from..to];
+            if self.words.len() > 1 && !self.words.iter().all(|word| position(name, word).is_some())
+            {
+                continue;
+            }
+            let own = self.state.get(index as usize).copied().unwrap_or(0);
+            let rank = rank(name, self.words) + if own & DULL != 0 { 10 } else { 0 };
+            let (length, start) = (name.len() as u32, from as u32);
+            let hit = Hit { rank, length, folder: index, start, is_dir };
+            if limit.is_some_and(|limit| hit >= limit) {
+                continue;
+            }
+            found.push(hit);
+            if found.len() >= 4 * self.most.max(64) {
+                let (_, worst, _) = found.select_nth_unstable(self.most);
+                limit = Some(*worst);
+                found.truncate(self.most);
+            }
+        }
+        found
+    }
+}
+
+/// A word that is looked for in much text, whatever the case of Latin letters there.
+struct Needle<'a> {
+    /// Lowercase.
+    word: &'a [u8],
+    /// The first and the last sign, and the bit in which its two forms differ.
+    first: (u8, u8),
+    last: (u8, u8),
+    /// The processor compares 32 signs at once.
+    wide: bool,
+}
+
+impl<'a> Needle<'a> {
+    fn new(word: &'a [u8]) -> Self {
+        let forms = |sign: Option<&u8>| {
+            let sign = sign.copied().unwrap_or(0);
+            (sign, if sign.is_ascii_lowercase() { 0x20 } else { 0 })
+        };
+        Self {
+            word,
+            first: forms(word.first()),
+            last: forms(word.last()),
+            wide: std::arch::is_x86_feature_detected!("avx2"),
+        }
+    }
+
+    /// The first place from `from` on. The whole word lies before `to`.
+    fn find(&self, text: &[u8], from: usize, to: usize) -> Option<usize> {
+        let to = to.min(text.len());
+        let mut at = from;
+        if self.wide && from < to {
+            // SAFETY: the processor can do it, as was asked in `new`.
+            match unsafe { self.find_wide(&text[..to], from) } {
+                Ok(hit) => return Some(hit),
+                Err(rest) => at = rest,
+            }
+        }
+        position(text.get(at..to)?, self.word).map(|hit| at + hit)
+    }
+
+    /// Where it is, or up to where it is not.
+    #[target_feature(enable = "avx2")]
+    fn find_wide(&self, text: &[u8], from: usize) -> Result<usize, usize> {
+        use std::arch::x86_64::{
+            __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+            _mm256_or_si256, _mm256_set1_epi8,
+        };
+        const STEP: usize = 32;
+        let all = |sign: u8| _mm256_set1_epi8(sign.cast_signed());
+        let (first, first_forms) = (all(self.first.0), all(self.first.1));
+        let (last, last_forms) = (all(self.last.0), all(self.last.1));
+        let further = self.word.len() - 1;
+        let mut at = from;
+        while at + further + STEP <= text.len() {
+            // SAFETY: 32 bytes from `at` and from `at + further` are inside of the text.
+            let (one, other) = unsafe {
+                let start = text.as_ptr().add(at);
+                (
+                    _mm256_loadu_si256(start.cast::<__m256i>()),
+                    _mm256_loadu_si256(start.add(further).cast::<__m256i>()),
+                )
+            };
+            let one = _mm256_cmpeq_epi8(_mm256_or_si256(one, first_forms), first);
+            let other = _mm256_cmpeq_epi8(_mm256_or_si256(other, last_forms), last);
+            let mut both = _mm256_movemask_epi8(_mm256_and_si256(one, other)).cast_unsigned();
+            while both != 0 {
+                let hit = at + both.trailing_zeros() as usize;
+                if text[hit..=hit + further].eq_ignore_ascii_case(self.word) {
+                    return Ok(hit);
+                }
+                both &= both - 1;
+            }
+            at += STEP;
+        }
+        Err(at)
+    }
+}
+
+/// Folders of programs, in which people rarely look for something.
+fn is_dull(name: &[u8]) -> bool {
+    const NAMES: [&str; 9] = [
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "appdata",
+        "node_modules",
+        "__pycache__",
+        "target",
+        "site-packages",
+    ];
+    name.starts_with(b".")
+        || name.starts_with(b"$")
+        || NAMES.iter().any(|dull| dull.as_bytes().eq_ignore_ascii_case(name))
+}
+
+/// Whether it is in a folder that belongs to programs.
+pub fn is_of_programs(path: &Path) -> bool {
+    let folders = path.parent().into_iter().flat_map(Path::components);
+    folders.filter_map(|folder| folder.as_os_str().to_str()).any(|name| is_dull(name.as_bytes()))
+}
+
+/// The numbers of NTFS are as good as random already.
+#[derive(Default)]
+struct NumberHasher(u64);
+
+impl Hasher for NumberHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+
+    fn write_u32(&mut self, number: u32) {
+        self.write_u64(number.into());
+    }
+
+    fn write_u64(&mut self, number: u64) {
+        self.0 = (self.0.rotate_left(26) ^ number).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type Quick = BuildHasherDefault<NumberHasher>;
+
+/// A folder that has to be read: which drive, which position, and its path.
+type Job = (usize, u32, String);
+
+/// Jobs that wait, and whether nobody wants them any more.
+type Queue = (Mutex<(Vec<Job>, bool)>, Condvar);
+type Reading = (usize, u32, Option<Listing>);
+
+/// Threads that read folders and send back what is in them.
+struct Readers {
+    queue: Arc<Queue>,
+    answers: Receiver<Reading>,
+    sender: Sender<Reading>,
+    threads: usize,
+    /// Jobs without an answer yet.
+    open: usize,
+}
+
+impl Readers {
+    fn new() -> Self {
+        let (sender, answers) = mpsc::channel();
+        Self { queue: Arc::default(), answers, sender, threads: 0, open: 0 }
+    }
+
+    fn read(&mut self, jobs: Vec<Job>) {
+        const MOST: usize = 8;
+        self.open += jobs.len();
+        while self.threads < MOST.min(self.open) {
+            let (queue, sender) = (Arc::clone(&self.queue), self.sender.clone());
+            let thread = std::thread::Builder::new().name("folders".into());
+            let started = thread.spawn(move || {
+                let mut buffer = buffer();
+                while let Some((drive, index, path)) = Self::next(&queue) {
+                    let listing = list(&path, &mut buffer).ok();
+                    if sender.send((drive, index, listing)).is_err() {
+                        break;
+                    }
+                }
+            });
+            match started {
+                Ok(_) => self.threads += 1,
+                Err(error) => {
+                    tracing::warn!(%error, "no thread to read folders");
+                    break;
+                }
+            }
+        }
+        if self.threads == 0 {
+            // Then right here.
+            let mut buffer = buffer();
+            for (drive, index, path) in jobs {
+                let _ = self.sender.send((drive, index, list(&path, &mut buffer).ok()));
+            }
+            return;
+        }
+        if let Ok(mut queue) = self.queue.0.lock() {
+            queue.0.extend(jobs);
+        }
+        self.queue.1.notify_all();
+    }
+
+    fn next(queue: &Queue) -> Option<Job> {
+        let mut jobs = queue.0.lock().ok()?;
+        loop {
+            if jobs.1 {
+                return None;
+            }
+            if let Some(job) = jobs.0.pop() {
+                return Some(job);
+            }
+            jobs = queue.1.wait(jobs).ok()?;
+        }
+    }
+}
+
+impl Drop for Readers {
+    fn drop(&mut self) {
+        if let Ok(mut queue) = self.queue.0.lock() {
+            queue.1 = true;
+        }
+        self.queue.1.notify_all();
+    }
+}
+
+/// One drive that has news.
+struct News {
+    /// Where the journal ends now.
+    next: i64,
+    /// The folders of this drive by their numbers.
+    known: HashMap<u64, u32, Quick>,
+    /// Folders that were read again, and what is in them: position and number.
+    read: HashSet<u32, Quick>,
+    seen: HashSet<(u32, u64), Quick>,
+}
+
+/// Finds out what has changed since the names were read. Folders are read by other threads, so
+/// that one can go on searching meanwhile.
+pub struct CatchUp {
+    readers: Readers,
+    news: Vec<Option<News>>,
+    /// Drives that have to be read from the start.
+    pub lost: Vec<String>,
+    /// Whether anything has changed at all.
+    pub any: bool,
+    /// How many folders were read.
+    pub folders: usize,
+}
+
+impl CatchUp {
+    pub fn begin(names: &mut Names) -> Self {
+        let mut own = Self {
+            readers: Readers::new(),
+            news: Vec::new(),
+            lost: Vec::new(),
+            any: false,
+            folders: 0,
+        };
+        for drive in 0..names.volumes.len() {
+            let volume = names.volumes[drive].clone();
+            let news = (volume.journal != 0).then(|| {
+                let handle = open_volume(&volume.root).ok()?;
+                let (id, _) = journal(&handle)?;
+                (id == volume.journal).then(|| changes(&handle, id, volume.next)).flatten()
+            });
+            let Some((changed, next)) = news.flatten() else {
+                own.lost.push(volume.root);
+                own.news.push(None);
+                continue;
+            };
+            if changed.is_empty() {
+                names.volumes[drive].next = next;
+                own.news.push(None);
+                continue;
+            }
+            names.prepare();
+            let on_drive = |state: &u8| state & HERE != 0 && usize::from(state >> DRIVE) == drive;
+            let states = names.map.state.iter().enumerate();
+            let known: HashMap<u64, u32, Quick> = states
+                .filter(|(_, state)| on_drive(state))
+                .map(|(index, _)| (names.dirs[index].id, index as u32))
+                .collect();
+            // The first folder has a number that never changes.
+            const ROOT: u64 = 5;
+            let jobs: Vec<Job> = changed
+                .iter()
+                .filter_map(|id| {
+                    let is_root = id & 0xffff_ffff_ffff == ROOT;
+                    let index = if is_root { volume.first } else { *known.get(id)? };
+                    Some((drive, index, names.path(index as usize)?))
+                })
+                .collect();
+            if jobs.is_empty() {
+                names.volumes[drive].next = next;
+                own.news.push(None);
+                continue;
+            }
+            own.news.push(Some(News {
+                next,
+                known,
+                read: HashSet::default(),
+                seen: HashSet::default(),
+            }));
+            own.folders += jobs.len();
+            own.readers.read(jobs);
+        }
+        own
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.readers.open == 0 && self.news.iter().all(Option::is_none)
+    }
+
+    /// Takes over what has been read by now, without waiting. Returns whether anything is new.
+    pub fn step(&mut self, names: &mut Names) -> bool {
+        let mut new = false;
+        while let Ok((drive, index, listing)) = self.readers.answers.try_recv() {
+            self.take(names, drive, index, listing);
+            new = true;
+        }
+        self.close(names);
+        new
+    }
+
+    /// Waits for everything.
+    pub fn finish(&mut self, names: &mut Names) {
+        while self.readers.open > 0
+            && let Ok((drive, index, listing)) = self.readers.answers.recv()
+        {
+            self.take(names, drive, index, listing);
+        }
+        self.close(names);
+    }
+
+    fn take(&mut self, names: &mut Names, drive: usize, index: u32, listing: Option<Listing>) {
+        self.readers.open -= 1;
+        self.any = true;
+        let Some(news) = self.news.get_mut(drive).and_then(Option::as_mut) else { return };
+        let Some(listing) = listing else {
+            // It is gone, or no longer for us. Whether it is there is up to the folder above.
+            names.dirs[index as usize].files = (0, 0);
+            return;
+        };
+        news.read.insert(index);
+        names.set_files(index, &listing.files);
+        let mut jobs: Vec<Job> = Vec::new();
+        for (name, id) in listing.dirs {
+            news.seen.insert((index, id));
+            match news.known.get(&id) {
+                // It was here, or came from elsewhere, with everything inside.
+                Some(&child) => {
+                    if names.part(names.dirs[child as usize].name) != name.as_slice() {
+                        names.set_name(child, &name);
+                    }
+                    names.dirs[child as usize].parent = index;
+                }
+                None => {
+                    let child = names.dirs.len() as u32;
+                    names.dirs.push(Dir { parent: index, id, name: (0, 0), files: (0, 0) });
+                    names.map.state.push(0);
+                    names.set_name(child, &name);
+                    news.known.insert(id, child);
+                    if let Some(path) = names.path(child as usize) {
+                        jobs.push((drive, child, path));
+                    }
+                }
+            }
+        }
+        names.map.state.clear();
+        self.folders += jobs.len();
+        self.readers.read(jobs);
+    }
+
+    /// Everything of a drive has been read: what no folder has any more is gone.
+    fn close(&mut self, names: &mut Names) {
+        if self.readers.open == 0 {
+            for (drive, news) in self.news.iter_mut().enumerate() {
+                let Some(news) = news.take() else { continue };
+                for dir in &mut names.dirs {
+                    if news.read.contains(&dir.parent) && !news.seen.contains(&(dir.parent, dir.id))
+                    {
+                        dir.parent = GONE;
+                    }
+                }
+                names.volumes[drive].next = news.next;
+                names.map.state.clear();
+            }
+        }
+        if names.map.ready && names.map.state.len() != names.dirs.len() {
+            names.map.state = names.states();
+        }
+    }
+}
+
 /// Older than this, drives without a journal are read again.
 const STALE: Duration = Duration::from_secs(24 * 60 * 60);
-/// How often what has changed is written down.
-const KEEP: Duration = Duration::from_secs(10 * 60);
+/// So long after it was read, a drive whose journal has run over is read again. It happens when
+/// very much is written.
+const SOON: Duration = Duration::from_secs(10 * 60);
+/// What has changed is written down after this time, or if finding it out was much work.
+const KEEP: Duration = Duration::from_secs(6 * 60 * 60);
+const MUCH: usize = 300;
 
 /// The names while someone is searching.
 pub struct Finder {
     file: PathBuf,
     names: Option<Names>,
+    catch_up: Option<CatchUp>,
     /// Reading the drives was asked for already.
     asked: bool,
 }
 
 impl Finder {
     pub fn new(file: PathBuf) -> Self {
-        Self { file, names: None, asked: false }
+        Self { file, names: None, catch_up: None, asked: false }
     }
 
-    /// Up to date, or `None` as long as the drives have not been read.
-    pub fn ready(&mut self) -> Option<&Names> {
+    /// The names as far as they are known, or `None` as long as the drives have not been read.
+    /// Never waits for a drive other than for the file itself.
+    pub fn names(&mut self) -> Option<&Names> {
         if self.names.is_none() {
             self.names = Names::load(&self.file).ok().filter(|names| !names.is_empty());
-        }
-        let age = std::fs::metadata(&self.file).and_then(|facts| facts.modified()).ok();
-        let age = age.and_then(|time| time.elapsed().ok()).unwrap_or(STALE);
-        let Some(names) = &mut self.names else {
-            self.ask();
-            return None;
-        };
-        let (lost, new) = names.update();
-        let more = drives().iter().any(|root| !names.volumes.iter().any(|v| v.root == *root));
-        let wasteful = names.waste() > 0.4;
-        if new
-            && age > KEEP
-            && let Err(error) = names.save(&self.file)
-        {
-            tracing::warn!(%error, "could not write the names");
-        }
-        if more || wasteful || (!lost.is_empty() && age >= STALE) {
-            self.ask();
+            match &mut self.names {
+                Some(names) => names.prepare(),
+                None => self.ask(),
+            }
         }
         self.names.as_ref()
+    }
+
+    /// Begins to find out what has changed. [`Self::step`] takes it over, bit by bit.
+    pub fn look(&mut self) {
+        if self.catch_up.is_none()
+            && let Some(names) = &mut self.names
+        {
+            self.catch_up = Some(CatchUp::begin(names));
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.catch_up.is_some()
+    }
+
+    /// Whether the names have changed since the last time.
+    pub fn step(&mut self) -> bool {
+        let (Some(names), Some(catch_up)) = (&mut self.names, &mut self.catch_up) else {
+            return false;
+        };
+        let new = catch_up.step(names);
+        if catch_up.is_done() {
+            self.settle();
+        }
+        new
+    }
+
+    /// Everything that has changed is known: whether it is worth writing down, or whether a drive
+    /// has to be read again. Another process does that, so that nobody waits for it here.
+    fn settle(&mut self) {
+        let (Some(names), Some(catch_up)) = (&self.names, self.catch_up.take()) else { return };
+        let age = std::fs::metadata(&self.file).and_then(|facts| facts.modified()).ok();
+        let age = age.and_then(|time| time.elapsed().ok()).unwrap_or(STALE);
+        let present = drives();
+        let old = names.volumes.iter().any(|volume| {
+            let allowed = if volume.journal == 0 { STALE } else { SOON };
+            catch_up.lost.contains(&volume.root) && present.contains(&volume.root) && age >= allowed
+        });
+        let new = present.iter().any(|root| !names.volumes.iter().any(|v| v.root == *root));
+        let much = catch_up.any && (age > KEEP || catch_up.folders > MUCH);
+        if old || new || much || names.old || names.waste() > 0.4 {
+            self.ask();
+        }
     }
 
     /// Gives the memory back.
     pub fn forget(&mut self) {
         self.names = None;
+        self.catch_up = None;
     }
 
     /// Starts `rs-launcher --names`, which outlives the search.
@@ -936,6 +1485,53 @@ impl Finder {
     }
 }
 
+/// The facts of many files, read by several threads, since each may be a trip to the drive.
+pub struct FactsOf {
+    answers: Receiver<(usize, Option<std::fs::Metadata>)>,
+    stop: Arc<AtomicBool>,
+}
+
+impl FactsOf {
+    /// They come in any order, with their position in the list.
+    pub fn read(paths: Vec<PathBuf>) -> Self {
+        const THREADS: usize = 12;
+        /// For so few no other thread is worth it.
+        const FEW: usize = 8;
+        let (sender, answers) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let work = Arc::new((paths, AtomicUsize::new(0), Arc::clone(&stop)));
+        let run = |work: &(Vec<PathBuf>, AtomicUsize, Arc<AtomicBool>), sender: &Sender<_>| {
+            while !work.2.load(Ordering::Relaxed) {
+                let index = work.1.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = work.0.get(index) else { break };
+                if sender.send((index, std::fs::symlink_metadata(path).ok())).is_err() {
+                    break;
+                }
+            }
+        };
+        for _ in 0..work.0.len().div_ceil(FEW).min(THREADS) {
+            let (work, sender) = (Arc::clone(&work), sender.clone());
+            let thread = std::thread::Builder::new().name("facts".into());
+            if thread.spawn(move || run(&work, &sender)).is_err() {
+                break;
+            }
+        }
+        Self { answers, stop }
+    }
+
+    /// The next one, `Err(true)` if there will be no more, or `Err(false)` if it takes too long.
+    pub fn next(&self, wait: Duration) -> Result<(usize, Option<std::fs::Metadata>), bool> {
+        let end = |error| error == mpsc::RecvTimeoutError::Disconnected;
+        self.answers.recv_timeout(wait).map_err(end)
+    }
+}
+
+impl Drop for FactsOf {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Reads what is missing, one drive after the other, and writes the file after each. Returns at
 /// once if another process is at it.
 pub fn refresh(file: &Path) -> io::Result<()> {
@@ -948,26 +1544,34 @@ pub fn refresh(file: &Path) -> io::Result<()> {
         mutex
     };
     let mut names = Names::load(file).unwrap_or_default();
+    let all = names.old;
     let (lost, _) = names.update();
-    let mut names = names.compact(&lost);
     let present = drives();
-    let gone: Vec<String> = names.volumes.iter().map(|volume| volume.root.clone()).collect();
-    let gone: Vec<String> = gone.into_iter().filter(|root| !present.contains(root)).collect();
-    if !gone.is_empty() {
-        names = names.compact(&gone);
-    }
+    let roots = names.volumes.iter().map(|volume| volume.root.clone());
+    let gone: Vec<String> = roots.filter(|root| !present.contains(root)).collect();
+    names = names.compact(&gone);
     // Quick ones first.
     let mut wanted: Vec<(bool, String)> = present
         .into_iter()
-        .filter(|root| !names.volumes.iter().any(|volume| volume.root == *root))
+        .filter(|root| {
+            all || lost.contains(root) || !names.volumes.iter().any(|volume| volume.root == *root)
+        })
         .map(|root| (has_heads(&root), root))
         .collect();
     wanted.sort();
-    names.save(file)?;
+    // Not written as long as something is missing that nobody would notice later.
+    if !all {
+        names.save(file)?;
+    }
+    let mut left = wanted.len();
     for (_, root) in wanted {
         let start = Instant::now();
+        // What was known until now is in the file and can be searched in the meantime.
         names.read_drives(std::slice::from_ref(&root));
-        names.save(file)?;
+        left -= 1;
+        if !all || left == 0 {
+            names.save(file)?;
+        }
         tracing::info!(root, all = names.len(), time = ?start.elapsed(), "names read");
     }
     Ok(())
@@ -1088,12 +1692,146 @@ mod tests {
         names.save(&file).unwrap();
         assert_eq!(Names::load(&file).unwrap(), names);
         let bytes = std::fs::read(&file).unwrap();
-        assert!(Names::parse(&bytes[..bytes.len() - 1]).is_none());
-        assert!(Names::parse(b"something else").is_none());
+        assert!(Names::parse(bytes[..bytes.len() - 1].to_vec()).is_none());
+        assert!(Names::parse(b"something else".to_vec()).is_none());
+        let old = Names::parse([OLD_MAGIC, &bytes[8..]].concat()).unwrap();
+        assert!(old.old && old == names, "what an older version has written still helps");
         let compact = names.compact(&[]);
         assert_eq!(compact.len(), names.len());
         assert_eq!(found(&compact, &["budget"]), found(&names, &["budget"]));
         assert!(names.compact(&["C:\\".into()]).is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// As if the journal had said that these folders have changed.
+    fn catch_up(names: &mut Names, changed: &[&str]) -> CatchUp {
+        names.prepare();
+        let known = (0..names.dirs.len()).map(|index| (names.dirs[index].id, index as u32));
+        let news = News {
+            next: 7,
+            known: known.collect(),
+            read: HashSet::default(),
+            seen: HashSet::default(),
+        };
+        let mut catch_up = CatchUp {
+            readers: Readers::new(),
+            news: vec![Some(news)],
+            lost: Vec::new(),
+            any: false,
+            folders: 0,
+        };
+        let paths =
+            (0..names.dirs.len()).filter_map(|index| Some((0, index as u32, names.path(index)?)));
+        let ends = |path: &str| changed.iter().any(|name| path.ends_with(name));
+        catch_up.readers.read(paths.filter(|(_, _, path)| ends(path)).collect());
+        catch_up
+    }
+
+    #[test]
+    fn what_has_changed_is_taken_over() {
+        let folder = sandbox("news");
+        let mut names = crawl(&folder);
+        std::fs::rename(folder.join("Budget.xlsx"), folder.join(r"deep\Budget 2027.xlsx")).unwrap();
+        std::fs::rename(folder.join(r"deep\er"), folder.join("moved")).unwrap();
+        std::fs::remove_dir_all(folder.join("node_modules")).unwrap();
+        std::fs::create_dir_all(folder.join(r"new\newer")).unwrap();
+        std::fs::write(folder.join(r"new\newer\budget 3.txt"), "x").unwrap();
+        let top = folder.file_name().unwrap().to_str().unwrap();
+        let mut news = catch_up(&mut names, &[top, "deep"]);
+        assert!(!news.is_done());
+        while !news.is_done() {
+            news.step(&mut names);
+            assert!(names.map.state.len() == names.dirs.len(), "one can always search");
+            std::thread::yield_now();
+        }
+        assert!(news.any && news.lost.is_empty() && names.volumes[0].next == 7);
+        let all = ["BUDGET.pdf", "budget 3.txt", "Budget 2027.xlsx", "my budget 2.txt"];
+        assert_eq!(found(&names, &["budget"]), all);
+        assert_eq!(found(&names, &["er"]), ["newer"], "the old name is gone");
+        assert_eq!(found(&names, &["move"]), ["moved"]);
+        // The quick way knows the same as one that is made from the start, and still has the
+        // places of what is out of date.
+        let (fresh, places) = (names.make_map(), &names.map.places);
+        assert_eq!(fresh.state, names.map.state);
+        assert!(places.is_sorted() && fresh.places.iter().all(|place| places.contains(place)));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_takes_everything_with_it() {
+        let folder = sandbox("gone");
+        let mut names = crawl(&folder);
+        std::fs::remove_dir_all(folder.join("deep")).unwrap();
+        let top = folder.file_name().unwrap().to_str().unwrap();
+        // In any order: the folder itself is among those that have changed.
+        catch_up(&mut names, &[top, "deep", "er"]).finish(&mut names);
+        assert_eq!(found(&names, &["budget"]), ["Budget.xlsx", "my budget 2.txt", "budget.js"]);
+        assert!(found(&names, &["deep"]).is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_best_of_many_and_all_threads_agree() {
+        // Enough text for several threads.
+        let mut names = Names::default();
+        let mut dir = |parent: u32, name: &str, files: &str| {
+            let (name, files) = (names.add_text(name.as_bytes()), names.add_text(files.as_bytes()));
+            names.dirs.push(Dir { parent, id: 0, name, files });
+        };
+        dir(NONE, "C:", "");
+        for folder in 0..6000 {
+            let files: String = (0..30).map(|n| format!("some file {folder}-{n}.dat\n")).collect();
+            let special = if folder % 1000 == 999 { "Needle.txt\nmy needle.txt\n" } else { "" };
+            dir(0, &format!("folder {folder}"), &(files + special));
+        }
+        assert!(names.text.len() > 3 << 20);
+        names.volumes.push(Volume { root: "C:\\".into(), journal: 0, next: 0, first: 0 });
+        let find = |names: &Names, words: &[&str], most| names.find(words, None, most, &|| false);
+        let all = find(&names, &["needle"], 50);
+        assert_eq!(all.len(), 12);
+        assert!(all[..6].iter().all(|hit| hit.path.ends_with("Needle.txt")));
+        assert_eq!(find(&names, &["needle"], 3).len(), 3);
+        assert_eq!(find(&names, &["file", "5999-29"], 9).len(), 1, "the last one");
+        // Far more than are wanted: still the shortest.
+        let best = find(&names, &["file"], 10);
+        assert!(
+            best.iter()
+                .all(|hit| hit.path.as_os_str().len() == r"C:\folder 1\some file 1-1.dat".len())
+        );
+        names.prepare();
+        assert_eq!(find(&names, &["file"], 10), best, "prepared or not");
+    }
+
+    #[test]
+    fn many_signs_at_once_find_the_same() {
+        let mut state = 7u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (state >> 16) % below
+        };
+        let text: Vec<u8> = (0..4000).map(|_| b"aAbB\n-"[random(6) as usize]).collect();
+        for word in ["a", "ab", "b-a", "abba", "-", "bbabab", "a-b-a-b-a-b-a-b", "zz"] {
+            let needle = Needle::new(word.as_bytes());
+            for _ in 0..300 {
+                let (from, length) = (random(4000) as usize, random(90) as usize);
+                let to = (from + length).min(text.len());
+                let one = position(&text[from..to], word.as_bytes()).map(|at| from + at);
+                assert_eq!(needle.find(&text, from, to), one, "{word} in {from}..{to}");
+            }
+        }
+    }
+
+    #[test]
+    fn facts_of_all_files() {
+        let folder = sandbox("facts");
+        let names = ["Budget.xlsx", "not there", "node_modules", "my budget 2.txt"];
+        let facts = FactsOf::read(names.iter().map(|name| folder.join(name)).collect());
+        let mut found = [None; 4];
+        while let Ok((index, facts)) = facts.next(Duration::from_secs(9)) {
+            found[index] = facts.map(|facts| facts.is_dir());
+        }
+        assert_eq!(found, [Some(false), None, Some(true), Some(false)]);
+        assert_eq!(FactsOf::read(Vec::new()).next(Duration::from_secs(9)).err(), Some(true));
         std::fs::remove_dir_all(folder).unwrap();
     }
 

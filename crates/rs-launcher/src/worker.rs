@@ -5,9 +5,9 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use rs_system::names::Finder;
@@ -17,7 +17,7 @@ use rs_ui::{
 };
 use windows::Win32::{
     Foundation::HWND,
-    System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+    System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
 };
 
 use crate::{
@@ -152,54 +152,175 @@ pub fn start(
     Ok(())
 }
 
+enum Wish {
+    /// The number of the search, and what is searched.
+    Search(usize, String),
+    /// What the index of Windows found for this search.
+    More(usize, Vec<Found>),
+}
+
 /// Looks for files on a thread of its own. A new search ends the one before.
 pub struct Searcher {
-    queries: Sender<(usize, String)>,
+    wishes: Sender<Wish>,
     current: Arc<AtomicUsize>,
 }
 
 impl Searcher {
     pub fn start(hwnd: HWND, message: u32, answers: Sender<Answer>) -> std::io::Result<Self> {
-        let (queries, inbox) = mpsc::channel::<(usize, String)>();
+        let (wishes, inbox) = mpsc::channel::<Wish>();
         let current = Arc::new(AtomicUsize::new(0));
-        let newest = Arc::clone(&current);
-        let target = hwnd.0 as isize;
-        std::thread::Builder::new().name("files".into()).spawn(move || {
-            let mut roots = Vec::new();
-            let mut finder = rs_ipc::paths::names_file().ok().map(Finder::new);
-            // Asks for the names if there are none yet, before anybody searches.
-            if let Some(finder) = &mut finder {
-                finder.ready();
-            }
-            while let Ok((serial, query)) = inbox.recv() {
-                let cancelled = || newest.load(Ordering::Relaxed) != serial;
-                // Someone who is typing has not finished yet.
-                std::thread::sleep(std::time::Duration::from_millis(40));
-                if cancelled() || query.is_empty() {
-                    continue;
-                }
-                if roots.is_empty() {
-                    roots = files::roots();
-                }
-                let names = finder.as_mut().and_then(Finder::ready);
-                files::search(&roots, names, &query, &cancelled, &mut |list| {
-                    if answers.send(Answer::Files(serial, list.to_vec())).is_ok() {
-                        crate::ui::post(HWND(target as *mut _), message);
-                    }
-                });
-            }
-        })?;
-        Ok(Self { queries, current })
+        let desk = Desk {
+            newest: Arc::clone(&current),
+            answers,
+            target: hwnd.0 as isize,
+            message,
+            index: start_index(Arc::clone(&current), wishes.clone())?,
+        };
+        std::thread::Builder::new().name("files".into()).spawn(move || desk.work(&inbox))?;
+        Ok(Self { wishes, current })
     }
 
     /// Nothing is searched for an empty query.
     pub fn search(&self, query: &str) {
         let serial = self.current.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.queries.send((serial, query.to_owned()));
+        let _ = self.wishes.send(Wish::Search(serial, query.to_owned()));
     }
 
     pub fn is_current(&self, serial: usize) -> bool {
         self.current.load(Ordering::Relaxed) == serial
+    }
+}
+
+/// The index of Windows takes its time, so it is asked from another thread, and only once nobody
+/// types any more.
+fn start_index(
+    newest: Arc<AtomicUsize>,
+    answers: Sender<Wish>,
+) -> std::io::Result<Sender<(usize, String)>> {
+    const QUIET: Duration = Duration::from_millis(120);
+    let (questions, inbox) = mpsc::channel::<(usize, String)>();
+    std::thread::Builder::new().name("index".into()).spawn(move || {
+        // SAFETY: COM for this thread, for as long as it lives.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        while let Ok((serial, query)) = inbox.recv() {
+            std::thread::sleep(QUIET);
+            if newest.load(Ordering::Relaxed) != serial {
+                continue;
+            }
+            let more = files::from_index(&query);
+            if !more.is_empty() && answers.send(Wish::More(serial, more)).is_err() {
+                break;
+            }
+        }
+    })?;
+    Ok(questions)
+}
+
+/// What is shown now.
+#[derive(Default)]
+struct Shown {
+    serial: usize,
+    query: String,
+    list: Vec<Found>,
+    /// From the index of Windows.
+    more: Vec<Found>,
+}
+
+/// Does the searching.
+struct Desk {
+    newest: Arc<AtomicUsize>,
+    answers: Sender<Answer>,
+    target: isize,
+    message: u32,
+    index: Sender<(usize, String)>,
+}
+
+impl Desk {
+    fn work(&self, inbox: &Receiver<Wish>) {
+        /// While folders are read that have changed. What comes soon is shown soon.
+        const FIRST: Duration = Duration::from_millis(15);
+        const LAST: Duration = Duration::from_millis(240);
+        let mut step = FIRST;
+        let mut finder = rs_ipc::paths::names_file().ok().map(Finder::new);
+        // Before anybody searches. Asks for the names if there are none yet.
+        if let Some(finder) = &mut finder {
+            finder.names();
+            finder.look();
+        }
+        let mut shown = Shown::default();
+        loop {
+            let busy = finder.as_ref().is_some_and(Finder::is_busy);
+            let wish = if busy {
+                inbox.recv_timeout(step)
+            } else {
+                inbox.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            };
+            match wish {
+                Ok(Wish::Search(serial, query)) => {
+                    if self.is_old(serial) || query.trim().is_empty() {
+                        continue;
+                    }
+                    shown = Shown { serial, query, ..Shown::default() };
+                    self.search(&mut finder, &mut shown);
+                    let _ = self.index.send((serial, shown.query.clone()));
+                    if let Some(finder) = &mut finder {
+                        finder.look();
+                    }
+                    step = FIRST;
+                }
+                Ok(Wish::More(serial, more)) => {
+                    if serial == shown.serial && !self.is_old(serial) {
+                        files::merge(&mut shown.list, more.clone(), &shown.query);
+                        shown.more = more;
+                        self.show(serial, &shown.list);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    step = (step * 2).min(LAST);
+                    let new = finder.as_mut().is_some_and(Finder::step);
+                    if new && !shown.query.is_empty() && !self.is_old(shown.serial) {
+                        self.search(&mut finder, &mut shown);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    fn is_old(&self, serial: usize) -> bool {
+        self.newest.load(Ordering::Relaxed) != serial
+    }
+
+    fn show(&self, serial: usize, list: &[Found]) {
+        if self.answers.send(Answer::Files(serial, list.to_vec())).is_ok() {
+            crate::ui::post(HWND(self.target as *mut _), self.message);
+        }
+    }
+
+    fn search(&self, finder: &mut Option<Finder>, shown: &mut Shown) {
+        let (serial, query) = (shown.serial, shown.query.clone());
+        let cancelled = || self.is_old(serial);
+        let mut tell = |list: &[Found]| {
+            let mut list = list.to_vec();
+            if !shown.more.is_empty() {
+                files::merge(&mut list, shown.more.clone(), &query);
+            }
+            // The same again would only cost a picture.
+            if list != shown.list || list.is_empty() {
+                self.show(serial, &list);
+                shown.list = list;
+            }
+        };
+        match finder.as_mut().and_then(Finder::names) {
+            Some(names) => files::from_names(names, &query, &cancelled, &mut tell),
+            None => {
+                // Looking through folders is work, and someone who types has not finished yet.
+                std::thread::sleep(Duration::from_millis(60));
+                if !cancelled() {
+                    files::search(&files::roots(), &query, &cancelled, &mut tell);
+                }
+            }
+        }
     }
 }
 

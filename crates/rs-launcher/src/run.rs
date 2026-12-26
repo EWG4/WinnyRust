@@ -720,7 +720,7 @@ fn work(hwnd: HWND, jobs: Receiver<Job>, answers: Sender<Answer>) -> std::io::Re
 }
 
 pub fn run(config: Config, pipe: &str) -> anyhow::Result<()> {
-    theme::apply(&config.ui);
+    theme::apply_all(&config);
     // Commands start in the folder of the user, as in Windows.
     if let Some(home) = std::env::var_os("USERPROFILE")
         && let Err(error) = std::env::set_current_dir(home)

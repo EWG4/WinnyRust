@@ -75,6 +75,23 @@ pub fn arrange(
         Scope::All => {
             let sum = calculate(query).map(Hit::Sum);
             let best = sum.or_else(|| found.first().map(|&index| Hit::Entry(index)));
+            // A file with this name is meant more likely than a program that only has the letters.
+            let lowercase = query.to_lowercase();
+            let is_weak = match &best {
+                Some(Hit::Entry(index)) => {
+                    let entry = &entries[*index];
+                    !is_app(entry) && !entry.name.to_lowercase().contains(&lowercase)
+                }
+                other => other.is_none(),
+            };
+            let fits = |file: &Found| {
+                !file.dull && !file.inside && file.name.to_lowercase().starts_with(&lowercase)
+            };
+            let named = files()
+                .into_iter()
+                .next()
+                .filter(|hit| matches!(hit, Hit::File(file) if fits(file)));
+            let best = if is_weak { named.or(best) } else { best };
             let best =
                 best.or_else(|| looks_like_command(query, entries).then(|| Hit::Run(query.into())));
             let rest = |hits: Vec<Hit>| -> Vec<Hit> {
@@ -85,7 +102,7 @@ pub fn arrange(
             add("Best match", best.clone().into_iter().collect(), 1);
             add("Apps", apps, 5);
             add("Settings and tools", tools, 4);
-            add("Files and folders", files(), 6);
+            add("Files and folders", rest(files()), 6);
             add("Commands", commands, 3);
             add("Web", vec![Hit::Web(query.to_owned())], 1);
         }
@@ -258,5 +275,26 @@ mod tests {
         assert_eq!(first("how to cook"), Hit::Web("how to cook".into()));
         assert_eq!(first("> dir"), Hit::Run("dir".into()));
         assert_eq!(first("6*7"), Hit::Sum("42".into()));
+
+        let file = |name: &str, dull| Found {
+            name: name.into(),
+            path: name.into(),
+            is_dir: false,
+            size: 0,
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            inside: false,
+            dull,
+        };
+        let best = |query: &str, found: &[usize], dull| {
+            let files = [file("sketch.png", dull)];
+            arrange(query, Scope::All, &entries, found, &files).remove(0)
+        };
+        let is_file =
+            |(title, hit): &Row| *title == Some("Best match") && matches!(hit, Hit::File(_));
+        assert!(is_file(&best("ske", &[], false)), "nothing else has this name");
+        assert!(!is_file(&best("ske", &[], true)), "part of a program");
+        assert!(is_file(&best("ske", &[0], false)), "a tool that only has the letters");
+        assert!(!is_file(&best("s", &[0], false)), "the name of a tool");
+        assert!(!is_file(&best("ske", &[1], false)), "short forms of apps are common");
     }
 }

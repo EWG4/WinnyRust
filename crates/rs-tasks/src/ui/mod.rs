@@ -174,7 +174,7 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
     if show_existing() {
         return Ok(());
     }
-    theme::apply(&config.ui);
+    theme::apply_all(config);
     let screen = Screen::at(cursor());
     let work = screen.work;
     let saved = Saved::load();

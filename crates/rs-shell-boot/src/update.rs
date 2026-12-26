@@ -138,7 +138,7 @@ fn stage(package: &[u8], version: Version) -> anyhow::Result<()> {
     fs::write(new.join(VERSION_FILE), name(version))?;
     let _ = fs::remove_dir_all(&ready);
     // Only a complete one gets this name.
-    fs::rename(&new, &ready).context("could not keep the new version")
+    setup::patient(|| fs::rename(&new, &ready)).context("could not keep the new version")
 }
 
 /// Puts a waiting version in place and starts it. Returns whether this program has to make room.
@@ -161,7 +161,8 @@ fn install_waiting(arguments: &[&str]) -> anyhow::Result<()> {
     let busy = folder()?.join("installing");
     let _ = fs::remove_dir_all(&busy);
     // Under another name it is not tried again, whatever happens now.
-    fs::rename(ready()?, &busy)?;
+    let ready = ready()?;
+    setup::patient(|| fs::rename(&ready, &busy))?;
     let result = (|| {
         ensure!(version > own_version()?, "it is not newer than this one");
         // The new version knows best what belongs to it.

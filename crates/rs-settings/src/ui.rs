@@ -205,7 +205,7 @@ pub fn show_running(page: Option<Page>) -> bool {
 }
 
 pub fn run(config: &Config, page: Page) -> anyhow::Result<()> {
-    theme::apply(&config.ui);
+    theme::apply_all(config);
     let screen = Screen::at(cursor());
     let work = screen.work;
     let width = screen.px(SIZE.0).min(work.right - work.left);

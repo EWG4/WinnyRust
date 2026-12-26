@@ -2,6 +2,8 @@
 
 use std::{collections::BTreeSet, path::PathBuf};
 
+use rs_system::names::is_of_programs;
+
 use crate::{
     entry::{self, Entry, Group, Order},
     places::Location,
@@ -26,6 +28,9 @@ pub struct Tab {
     pub serial: usize,
     /// Select these as soon as they are in the list.
     pub reveal: Vec<PathBuf>,
+    /// The entries are still those of the search before. They stay until there are new ones, so
+    /// that nothing flickers while somebody types.
+    pub stale: bool,
 }
 
 impl Tab {
@@ -44,6 +49,7 @@ impl Tab {
             problem: None,
             serial: 0,
             reveal: Vec::new(),
+            stale: false,
         }
     }
 
@@ -87,7 +93,15 @@ impl Tab {
             self.back.push(before);
         }
         self.forward.clear();
-        self.clear();
+        if searching {
+            self.selected.clear();
+            self.focus = None;
+            self.anchor = 0;
+            self.scroll = 0.0;
+            self.problem = None;
+        } else {
+            self.clear();
+        }
     }
 
     pub fn step(&mut self, forward: bool) -> bool {
@@ -114,11 +128,34 @@ impl Tab {
         self.anchor = 0;
         self.scroll = 0.0;
         self.problem = None;
+        self.stale = false;
+    }
+
+    /// More of what a search has found.
+    pub fn add(&mut self, entries: Vec<Entry>, order: Order, group: Group) {
+        let mut all = if std::mem::take(&mut self.stale) {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.entries)
+        };
+        // `fill` finds what was selected by its path.
+        let chosen = self.selected.iter().filter_map(|&index| all.get(index));
+        self.reveal.extend(chosen.map(|entry| entry.path.clone()));
+        all.extend(entries);
+        self.fill(all, order, group);
     }
 
     /// Shows a new listing and keeps what was selected.
     pub fn fill(&mut self, mut entries: Vec<Entry>, order: Order, group: Group) {
         self.headings = entry::arrange(&mut entries, order, group);
+        // Unless somebody wants another order, what belongs to programs comes after what people
+        // look for.
+        if matches!(self.location, Location::Search { .. })
+            && self.headings.is_empty()
+            && order == Order::default()
+        {
+            entries.sort_by_cached_key(|entry| is_of_programs(&entry.path));
+        }
         let chosen: Vec<PathBuf> = if self.reveal.is_empty() {
             self.selection().map(|entry| entry.path.clone()).collect()
         } else {
@@ -251,6 +288,46 @@ mod tests {
         assert_eq!(names(&tab), ["c"]);
         tab.fill(["a"].map(entry).into(), Order::default(), Group::None);
         assert!(tab.selected.is_empty());
+    }
+
+    #[test]
+    fn typing_on_does_not_flicker() {
+        let search =
+            |query: &str| Location::Search { root: r"C:\".into(), query: query.to_owned() };
+        let mut tab = tab();
+        tab.go(search("a"));
+        assert!(tab.entries.is_empty(), "a folder is not a result");
+        tab.add(["b", "a"].map(entry).into(), Order::default(), Group::None);
+        tab.choose(1, false, false);
+        tab.add(["aa"].map(entry).into(), Order::default(), Group::None);
+        assert_eq!((names(&tab), tab.entries.len()), (vec!["b"], 3));
+        tab.go(search("ab"));
+        tab.stale = true;
+        assert!(tab.entries.len() == 3 && tab.selected.is_empty());
+        tab.add(["ab"].map(entry).into(), Order::default(), Group::None);
+        tab.add(Vec::new(), Order::default(), Group::None);
+        assert_eq!(tab.entries.len(), 1);
+    }
+
+    #[test]
+    fn what_people_look_for_is_found_first() {
+        let paths =
+            [r"C:\Windows\a.txt", r"C:\Program Files", r"C:\me\AppData\b.txt", r"C:\me\c.txt"];
+        let entries = || -> Vec<Entry> {
+            paths.iter().map(|path| Entry { path: path.into(), ..entry(&path[10..]) }).collect()
+        };
+        let mut tab = Tab::new(Location::Search { root: r"C:\".into(), query: "x".into() });
+        let order = |tab: &Tab| -> Vec<usize> {
+            let place =
+                |entry: &Entry| paths.iter().position(|path| entry.path == PathBuf::from(path));
+            tab.entries.iter().filter_map(place).collect()
+        };
+        tab.fill(entries(), Order::default(), Group::None);
+        let ours = order(&tab);
+        assert!(ours[..2].contains(&3) && ours[..2].contains(&1), "{ours:?}");
+        let by_size = Order { by: entry::Column::Size, descending: false };
+        tab.fill(entries(), by_size, Group::None);
+        assert!(!order(&tab)[..2].contains(&3) || !order(&tab)[..2].contains(&1));
     }
 
     #[test]

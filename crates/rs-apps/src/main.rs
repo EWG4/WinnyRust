@@ -40,7 +40,7 @@ fn run(config: &Config, mut words: Vec<String>) -> anyhow::Result<()> {
             .context("could not enable per-monitor DPI awareness")?;
         OleInitialize(None).context("could not start OLE")?;
     }
-    theme::apply(&config.ui);
+    theme::apply_all(config);
     match program.id {
         "player" => app::run(program, player::Player::new(), words),
         id => bail!("{id} has no window"),

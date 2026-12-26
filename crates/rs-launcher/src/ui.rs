@@ -29,7 +29,7 @@ use rs_ui::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Security::Authentication::Identity::{GetUserNameExW, NameDisplay},
         UI::{
             Input::KeyboardAndMouse::{
@@ -107,7 +107,7 @@ const WM_APP_ANSWER: u32 = WM_APP + 2;
 const WM_APP_PING: u32 = WM_APP + 3;
 
 pub fn run(config: Config, mode: RunMode, pipe: &str, finder: bool) -> anyhow::Result<()> {
-    theme::apply(&config.ui);
+    theme::apply_all(&config);
     let screen = Screen::at(cursor());
     let (menu, inbox, answers) = StartMenu::load(config, mode, screen.px(PIN_ICON), finder);
     let had_cache = !menu.indexing.get();
@@ -323,6 +323,11 @@ struct StartMenu {
     selected: Cell<Option<usize>>,
     /// The result under the pointer.
     resting: Cell<Option<usize>>,
+    /// Where the pointer was at the last key. As long as it stays there, rows that come and go
+    /// below it are not pointed at.
+    still: Cell<Option<POINT>>,
+    /// The row that appeared below it meanwhile.
+    below: Cell<Option<usize>>,
     scroll: Cell<f32>,
     /// `None` inside: requested, or there is no icon.
     icons: RefCell<HashMap<String, Option<Icon>>>,
@@ -377,6 +382,8 @@ impl StartMenu {
             all_apps: Cell::new(false),
             selected: Cell::new(None),
             resting: Cell::new(None),
+            still: Cell::new(None),
+            below: Cell::new(None),
             scroll: Cell::new(0.0),
             saved_icons: Cell::new(known.len()),
             icons: RefCell::new(known),
@@ -604,6 +611,15 @@ impl StartMenu {
     fn scroll_to(&self, offset: f32, area: Rect) {
         let limit = (self.positions().1 - self.view_height(area)).max(0.0);
         self.scroll.set(offset.clamp(0.0, limit));
+    }
+
+    /// The pointer is on this row, and chooses it if it stays.
+    fn rest(&self, hwnd: HWND, position: Option<usize>) {
+        self.resting.set(position);
+        if position.is_some() {
+            // SAFETY: our own live window; no callback is passed.
+            unsafe { SetTimer(Some(hwnd), REST_TIMER, REST_DELAY, None) };
+        }
     }
 
     /// Scrolls just far enough to show the selected row.
@@ -1218,11 +1234,17 @@ impl View for StartMenu {
             Input::Hover(id) => {
                 let position =
                     if let Some(Id::Result(position)) = id { Some(position) } else { None };
-                self.resting.set(position);
-                if position.is_some() {
-                    // SAFETY: our own live window; no callback is passed.
-                    unsafe { SetTimer(Some(hwnd), REST_TIMER, REST_DELAY, None) };
+                if self.still.get().is_some_and(|still| still == rs_ui::monitor::cursor()) {
+                    self.below.set(position);
+                } else {
+                    self.rest(hwnd, position);
                 }
+            }
+            Input::Move { held: None, .. }
+                if self.still.get().is_some_and(|still| still != rs_ui::monitor::cursor()) =>
+            {
+                self.still.set(None);
+                self.rest(hwnd, self.below.take());
             }
             _ => {}
         }
@@ -1347,6 +1369,26 @@ mod tests {
                 save(&query.replace('*', "x").replace(' ', "-"));
             }
         }
+    }
+
+    #[test]
+    fn rows_that_come_below_a_resting_pointer_are_not_chosen() {
+        let (menu, _inbox, _answers) =
+            StartMenu::load(Config::default(), RunMode::DryRun, 32, false);
+        let place = RECT { left: 0, top: 0, right: 600, bottom: 500 };
+        let options = ViewOptions::popup("rs-launcher-still", place, 1.0);
+        let window = ViewWindow::create(&options, Rc::clone(&menu)).unwrap();
+        let hwnd = window.hwnd();
+        menu.field.set("zebra");
+        menu.filter();
+        menu.input(hwnd, Input::Hover(Some(Id::Result(1))));
+        assert_eq!((menu.resting.get(), menu.below.get()), (None, Some(1)));
+        // As if somebody had moved it since.
+        menu.still.set(Some(POINT { x: -9, y: -9 }));
+        menu.input(hwnd, Input::Move { at: (5.0, 5.0), held: None });
+        assert_eq!((menu.resting.get(), menu.below.get()), (Some(1), None));
+        menu.input(hwnd, Input::Hover(Some(Id::Result(2))));
+        assert_eq!(menu.resting.get(), Some(2));
     }
 
     #[test]

@@ -1,18 +1,33 @@
 //! Copies and moves files with several threads. Everything that needs a question is left to
 //! Windows: names that exist already, places that need administrator rights, links, a full disk.
+//!
+//! The content itself is moved by `CopyFileExW`: opening, reading and writing by hand is not
+//! faster, and programs that check files, such as Defender, know that call and need not look at
+//! the same content twice. What makes the difference is the order of the work:
+//!
+//! - Several threads in the same folder wait for each other, since only one at a time can add a
+//!   name to it. So they begin in different folders.
+//! - A drive with heads needs some 10 ms to get from one file to the next. So the files of a batch
+//!   are first opened, which tells where their content is, then read in the order in which they
+//!   lie on the disk, and only then copied, from memory.
 
 use std::{
     collections::HashSet,
     ffi::c_void,
+    ops::Range,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::AsRawHandle,
+    },
     path::{Component, Path, PathBuf},
     sync::{
-        Mutex,
+        Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
 
-use rs_system::names::has_heads;
+use rs_system::names::{self, has_heads};
 use windows::{
     Win32::{
         Foundation::{ERROR_REQUEST_ABORTED, HANDLE},
@@ -22,12 +37,23 @@ use windows::{
             FILE_FLAGS_AND_ATTRIBUTES, GetDiskFreeSpaceExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
             MOVE_FILE_FLAGS, MoveFileExW, PROGRESS_CANCEL, PROGRESS_CONTINUE, SetFileAttributesW,
         },
+        System::{
+            IO::DeviceIoControl,
+            Ioctl::FSCTL_GET_RETRIEVAL_POINTERS,
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        },
     },
     core::{HSTRING, PCWSTR},
 };
 
 /// Files from this size on are copied by fewer threads.
 const LARGE: u64 = 16 << 20;
+/// Files below this size are finished before anybody could see how far they are.
+const TINY: u64 = 1 << 20;
+/// So many files of one folder are given to a thread at once.
+const PORTION: usize = 32;
+/// The most files that are read ahead from a drive with heads.
+const BATCH: usize = 2048;
 /// Without anyone who shows the progress, only this much is done here.
 const SMALL_JOB: (usize, u64) = (400, 256 << 20);
 
@@ -101,6 +127,10 @@ struct File {
     size: u64,
     /// Which item it belongs to.
     item: usize,
+    /// Which folder it is in, among all that are copied.
+    folder: usize,
+    /// Its number on the drive, or 0.
+    id: u64,
 }
 
 struct Item {
@@ -115,39 +145,156 @@ fn is_link(facts: &std::fs::Metadata) -> bool {
     facts.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
 }
 
-/// Everything in `item`. `None` if there is something in it that is better left to Windows.
-fn scan(item: Item, index: usize, files: &mut Vec<File>, progress: &Progress) -> Option<Item> {
-    let mut item = item;
-    let facts = std::fs::symlink_metadata(&item.from).ok()?;
-    if is_link(&facts) {
-        return None;
-    }
-    if !facts.is_dir() {
-        let (from, to) = (item.from.clone(), item.to.clone());
-        files.push(File { from, to, size: facts.len(), item: index });
-        return Some(item);
-    }
-    let mut waiting = vec![(item.from.clone(), item.to.clone())];
-    while let Some((from, to)) = waiting.pop() {
-        if progress.cancelled.load(Relaxed) {
-            return Some(item);
+/// A folder that has to be read.
+struct Folder {
+    from: PathBuf,
+    to: PathBuf,
+    item: usize,
+    depth: usize,
+}
+
+/// Everything in the items, read by several threads.
+struct Scan<'a> {
+    progress: &'a Progress,
+    /// Folders that wait, and how many are being read.
+    waiting: Mutex<(Vec<Folder>, usize)>,
+    news: Condvar,
+    files: Mutex<Vec<File>>,
+    folders: Mutex<Vec<Folder>>,
+    count: AtomicUsize,
+    /// Items with something in them that is better left to Windows.
+    refused: Vec<AtomicBool>,
+}
+
+impl<'a> Scan<'a> {
+    fn run(items: &[Item], threads: usize, progress: &'a Progress) -> Self {
+        let scan = Self {
+            progress,
+            waiting: Mutex::default(),
+            news: Condvar::new(),
+            files: Mutex::default(),
+            folders: Mutex::default(),
+            count: AtomicUsize::new(0),
+            refused: items.iter().map(|_| AtomicBool::new(false)).collect(),
+        };
+        let mut waiting = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let (from, to) = (item.from.clone(), item.to.clone());
+            match std::fs::symlink_metadata(&item.from) {
+                Ok(facts) if is_link(&facts) => scan.refused[index].store(true, Relaxed),
+                Ok(facts) if facts.is_dir() => {
+                    waiting.push(Folder { from, to, item: index, depth: 0 });
+                }
+                Ok(facts) => {
+                    let folder = scan.count.fetch_add(1, Relaxed);
+                    let file = File { from, to, size: facts.len(), item: index, folder, id: 0 };
+                    scan.add(vec![file]);
+                }
+                Err(_) => scan.refused[index].store(true, Relaxed),
+            }
         }
-        for entry in std::fs::read_dir(&from).ok()? {
-            let entry = entry.ok()?;
-            let facts = entry.metadata().ok()?;
-            let (from, to) = (entry.path(), to.join(entry.file_name()));
-            if is_link(&facts) {
+        if !waiting.is_empty() {
+            if let Ok(mut place) = scan.waiting.lock() {
+                place.0 = waiting;
+            }
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| scan.work());
+                }
+            });
+        }
+        scan
+    }
+
+    fn add(&self, found: Vec<File>) {
+        self.progress.files.fetch_add(found.len(), Relaxed);
+        self.progress.bytes.fetch_add(found.iter().map(|file| file.size).sum(), Relaxed);
+        if let Ok(mut files) = self.files.lock() {
+            files.extend(found);
+        }
+    }
+
+    fn next(&self) -> Option<Folder> {
+        let mut waiting = self.waiting.lock().ok()?;
+        loop {
+            if self.progress.cancelled.load(Relaxed) {
+                self.news.notify_all();
                 return None;
             }
-            if facts.is_dir() {
-                waiting.push((from, to));
-            } else {
-                files.push(File { from, to, size: facts.len(), item: index });
+            if let Some(folder) = waiting.0.pop() {
+                waiting.1 += 1;
+                return Some(folder);
             }
+            // Nobody is reading, so nothing more will come.
+            if waiting.1 == 0 {
+                self.news.notify_all();
+                return None;
+            }
+            waiting = self.news.wait(waiting).ok()?;
         }
-        item.folders.push((from, to));
     }
-    Some(item)
+
+    fn work(&self) {
+        let mut buffer = names::buffer();
+        while let Some(folder) = self.next() {
+            let mut more = Vec::new();
+            if !self.refused[folder.item].load(Relaxed)
+                && self.read(&folder, &mut buffer, &mut more).is_none()
+            {
+                self.refused[folder.item].store(true, Relaxed);
+            }
+            if let Ok(mut folders) = self.folders.lock() {
+                folders.push(folder);
+            }
+            if let Ok(mut waiting) = self.waiting.lock() {
+                waiting.0.append(&mut more);
+                waiting.1 -= 1;
+            }
+            self.news.notify_all();
+        }
+    }
+
+    /// `None` if there is a link in it, or it cannot be read.
+    fn read(&self, folder: &Folder, buffer: &mut [u64], more: &mut Vec<Folder>) -> Option<()> {
+        let number = self.count.fetch_add(1, Relaxed);
+        let mut files = Vec::new();
+        let mut links = false;
+        let path = long(&folder.from);
+        names::read_folder(&String::from_utf16_lossy(&path), buffer, &mut |entry| {
+            let name = std::ffi::OsString::from_wide(entry.name);
+            let (from, to) = (folder.from.join(&name), folder.to.join(&name));
+            let item = folder.item;
+            if entry.is_link() {
+                links = true;
+            } else if entry.is_dir() {
+                more.push(Folder { from, to, item, depth: folder.depth + 1 });
+            } else {
+                files.push(File { from, to, size: entry.size, item, folder: number, id: entry.id });
+            }
+        })
+        .ok()?;
+        self.add(files);
+        (!links).then_some(())
+    }
+}
+
+/// The path in the form that may be longer than 260 letters, if it has to be. Without the zero.
+fn long(path: &Path) -> Vec<u16> {
+    /// A folder needs room for the name of a file in it.
+    const SHORT: usize = 240;
+    let text: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let start = |text: &str| -> Vec<u16> { text.encode_utf16().collect() };
+    if text.len() < SHORT || text.starts_with(&start(r"\\?\")) {
+        text
+    } else if text.starts_with(&start(r"\\")) {
+        [start(r"\\?\UNC\"), text[2..].to_vec()].concat()
+    } else {
+        [start(r"\\?\"), text].concat()
+    }
+}
+
+fn wide(path: &Path) -> HSTRING {
+    HSTRING::from_wide(&long(path))
 }
 
 fn root_of(path: &Path) -> String {
@@ -167,11 +314,107 @@ fn free_space(folder: &Path) -> Option<u64> {
     Some(free)
 }
 
-/// How many threads for small and for large files.
-fn threads(from: &str, to: &str) -> (usize, usize) {
-    // Over a network waiting takes the time, so many at once help.
-    let slow = |root: &str| !root.starts_with(r"\\") && has_heads(root);
-    if slow(from) || slow(to) { (1, 1) } else { (8, 2) }
+/// Over a network waiting takes the time, not a head.
+fn is_slow(root: &str) -> bool {
+    !root.starts_with(r"\\") && has_heads(root)
+}
+
+/// Runs `work` for the numbers below `count`, one after the other, on several threads.
+fn share(threads: usize, count: usize, progress: &Progress, work: impl Fn(usize) + Sync) {
+    let next = AtomicUsize::new(0);
+    let run = || {
+        while progress.go_on() {
+            let index = next.fetch_add(1, Relaxed);
+            if index >= count {
+                break;
+            }
+            work(index);
+        }
+    };
+    if threads.min(count) < 2 {
+        return run();
+    }
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(count) {
+            scope.spawn(run);
+        }
+    });
+}
+
+/// Portions of files that are in the same folder, first one of each folder, then the second ones.
+fn portions(files: &[File]) -> Vec<Range<usize>> {
+    let mut portions: Vec<(usize, Range<usize>)> = Vec::new();
+    let mut start = 0;
+    while start < files.len() {
+        let folder = files[start].folder;
+        let end = start + files[start..].iter().take_while(|file| file.folder == folder).count();
+        let parts = (start..end).step_by(PORTION).map(|from| from..(from + PORTION).min(end));
+        portions.extend(parts.enumerate());
+        start = end;
+    }
+    portions.sort_by_key(|(turn, range)| (*turn, range.start));
+    portions.into_iter().map(|(_, range)| range).collect()
+}
+
+/// Where the content of a file begins on the disk. 0 if it is next to its name, or unknown:
+/// Windows does not tell everybody about its own drive.
+fn place(file: &std::fs::File) -> i64 {
+    let start = 0i64;
+    // How many pieces, where the first one starts in the file, where it ends, where it is.
+    let mut answer = [0i64; 4];
+    let mut returned = 0;
+    // SAFETY: both buffers come with their real sizes and outlive the call, and the file is open.
+    let result = unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            FSCTL_GET_RETRIEVAL_POINTERS,
+            Some((&raw const start).cast()),
+            size_of_val(&start) as u32,
+            Some(answer.as_mut_ptr().cast()),
+            size_of_val(&answer) as u32,
+            Some(&mut returned),
+            None,
+        )
+    };
+    // It is an error that there are more pieces, but the first one is there.
+    let known = result.is_ok() || returned as usize == size_of_val(&answer);
+    if known { answer[3].max(0) } else { 0 }
+}
+
+/// How much may be read ahead: a part of the memory that nobody uses.
+fn room() -> u64 {
+    let mut memory =
+        MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: the structure has its size set and outlives the call.
+    let known = unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok();
+    let free = if known { memory.ullAvailPhys } else { 0 };
+    (free / 8).clamp(16 << 20, 256 << 20)
+}
+
+/// Reads files in the order in which they lie on the disk, so that Windows has them in memory.
+/// Whatever goes wrong here is noticed when they are copied.
+fn read_ahead(files: &[File], progress: &Progress) {
+    /// The drive itself puts so many requests into a good order.
+    const TOGETHER: usize = 8;
+    const PIECE: usize = 256 << 10;
+    let open: Mutex<Vec<(i64, usize, std::fs::File)>> = Mutex::default();
+    share(TOGETHER, files.len(), progress, |index| {
+        if let Ok(file) = std::fs::File::open(&files[index].from) {
+            let place = place(&file);
+            if let Ok(mut open) = open.lock() {
+                open.push((place, index, file));
+            }
+        }
+    });
+    let mut open = open.into_inner().unwrap_or_default();
+    // In the order of their numbers if nothing better is known, which is often the same.
+    open.sort_unstable_by_key(|(place, index, _)| (*place, *index));
+    share(TOGETHER, open.len(), progress, |index| {
+        use std::io::Read;
+        let mut file = &open[index].2;
+        let mut piece = vec![0u8; PIECE];
+        while progress.go_on() && file.read(&mut piece).is_ok_and(|length| length == PIECE) {}
+    });
 }
 
 struct Watch<'a> {
@@ -203,13 +446,14 @@ unsafe extern "system" fn on_progress(
 /// With all streams, attributes and times. Never over something that is there.
 fn copy_file(file: &File, progress: &Progress) -> windows::core::Result<()> {
     let mut watch = Watch { progress, counted: 0 };
-    let (from, to) = (HSTRING::from(file.from.as_path()), HSTRING::from(file.to.as_path()));
+    let (from, to) = (wide(&file.from), wide(&file.to));
+    let tiny = file.size < TINY;
     // SAFETY: the strings and `watch` outlive the call, which waits until everything is copied.
     let result = unsafe {
         CopyFileExW(
             &from,
             &to,
-            Some(on_progress),
+            if tiny { None } else { Some(on_progress) },
             Some((&raw mut watch).cast()),
             None,
             COPY_FILE_FAIL_IF_EXISTS,
@@ -230,7 +474,7 @@ fn copy_file(file: &File, progress: &Progress) -> windows::core::Result<()> {
 
 fn make_folder(from: &Path, to: &Path) -> windows::core::Result<()> {
     // SAFETY: the strings outlive the call.
-    unsafe { CreateDirectoryExW(&HSTRING::from(from), &HSTRING::from(to), None) }
+    unsafe { CreateDirectoryExW(&wide(from), &wide(to), None) }
 }
 
 /// Without asking. Only for what has just been copied.
@@ -276,7 +520,7 @@ pub fn run(items: &[PathBuf], to: &Path, progress: &Progress, watched: bool) -> 
                 return true;
             }
             let flags = MOVE_FILE_FLAGS(0);
-            let (old, new) = (HSTRING::from(from.as_path()), HSTRING::from(target.as_path()));
+            let (old, new) = (wide(from), wide(target));
             // SAFETY: the strings outlive the call.
             match unsafe { MoveFileExW(&old, PCWSTR(new.as_ptr()), flags) } {
                 Ok(()) => outcome.done.push((from.clone(), target.clone())),
@@ -285,70 +529,105 @@ pub fn run(items: &[PathBuf], to: &Path, progress: &Progress, watched: bool) -> 
             false
         });
     }
-    let mut files = Vec::new();
-    let mut known: Vec<Item> = Vec::new();
-    for (from, to) in rest {
-        let before = files.len();
-        let item = Item { from: from.clone(), to, folders: Vec::new() };
-        match scan(item, known.len(), &mut files, progress) {
-            Some(item) => known.push(item),
-            None => {
-                files.truncate(before);
-                outcome.left.push(from);
-            }
-        }
+    let from = rest.first().map_or_else(String::new, |(from, _)| root_of(from));
+    let (slow_from, slow_to) = (is_slow(&from), is_slow(&root_of(to)));
+    let threads = std::thread::available_parallelism().map_or(8, |count| count.get().clamp(8, 12));
+    let mut known: Vec<Item> =
+        rest.into_iter().map(|(from, to)| Item { from, to, folders: Vec::new() }).collect();
+    let scan = Scan::run(&known, if slow_from { 2 } else { threads }, progress);
+    let mut refused: HashSet<usize> =
+        (0..known.len()).filter(|index| scan.refused[*index].load(Relaxed)).collect();
+    let mut files = scan.files.into_inner().unwrap_or_default();
+    let mut folders = scan.folders.into_inner().unwrap_or_default();
+    if !refused.is_empty() {
+        files.retain(|file| !refused.contains(&file.item));
+        folders.retain(|folder| !refused.contains(&folder.item));
+    }
+    let count = |files: &[File]| {
         progress.files.store(files.len(), Relaxed);
         progress.bytes.store(files.iter().map(|file| file.size).sum(), Relaxed);
-    }
-    let bytes = progress.bytes.load(Relaxed);
+        progress.bytes.load(Relaxed)
+    };
+    let bytes = count(&files);
     let too_much = !watched && (files.len() > SMALL_JOB.0 || bytes > SMALL_JOB.1);
     if too_much || free_space(to).is_some_and(|free| free < bytes) {
         outcome.left.extend(known.into_iter().map(|item| item.from));
         return outcome;
     }
     // Where the first folder cannot be made, administrator rights are needed.
-    let mut refused = HashSet::new();
-    for (index, item) in known.iter().enumerate() {
-        for (from, to) in &item.folders {
-            if let Err(error) = make_folder(from, to) {
+    folders.sort_by_key(|folder| folder.depth);
+    let wrong: Vec<AtomicBool> = known.iter().map(|_| AtomicBool::new(false)).collect();
+    for level in folders.chunk_by(|one, other| one.depth == other.depth) {
+        share(threads, level.len(), progress, |index| {
+            let Folder { from, to, item, .. } = &level[index];
+            if !wrong[*item].load(Relaxed)
+                && let Err(error) = make_folder(from, to)
+            {
                 tracing::info!(%error, "left to Windows");
-                item.folders.iter().rev().for_each(|(_, to)| _ = std::fs::remove_dir(to));
-                refused.insert(index);
-                break;
-            }
-        }
-    }
-    files.retain(|file| !refused.contains(&file.item));
-    let from = known.first().map_or_else(String::new, |item| root_of(&item.from));
-    let failed = Mutex::new(Vec::new());
-    let (large, small): (Vec<File>, Vec<File>) =
-        files.into_iter().partition(|file| file.size >= LARGE);
-    let (many, few) = threads(&from, &root_of(to));
-    for (files, count) in [(&small, many), (&large, few)] {
-        let next = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..count.min(files.len()) {
-                scope.spawn(|| {
-                    while progress.go_on()
-                        && let Some(file) = files.get(next.fetch_add(1, Relaxed))
-                    {
-                        let result = copy_file(file, progress).and_then(|()| {
-                            if progress.moving {
-                                remove_file(&file.from)?;
-                            }
-                            Ok(())
-                        });
-                        if let Err(error) = result
-                            && error.code() != ERROR_REQUEST_ABORTED.to_hresult()
-                            && let Ok(mut failed) = failed.lock()
-                        {
-                            failed.push((file.item, file.from.clone(), error));
-                        }
-                    }
-                });
+                wrong[*item].store(true, Relaxed);
             }
         });
     }
+    for folder in folders {
+        known[folder.item].folders.push((folder.from, folder.to));
+    }
+    for (index, item) in known.iter().enumerate().filter(|(index, _)| wrong[*index].load(Relaxed)) {
+        item.folders.iter().rev().for_each(|(_, to)| _ = std::fs::remove_dir(to));
+        refused.insert(index);
+    }
+    files.retain(|file| !refused.contains(&file.item));
+    count(&files);
+    let failed = Mutex::new(Vec::new());
+    let (large, mut small): (Vec<File>, Vec<File>) =
+        files.into_iter().partition(|file| file.size >= LARGE);
+    let transfer = |file: &File| {
+        let result = copy_file(file, progress).and_then(|()| {
+            if progress.moving {
+                remove_file(&file.from)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result
+            && error.code() != ERROR_REQUEST_ABORTED.to_hresult()
+            && let Ok(mut failed) = failed.lock()
+        {
+            failed.push((file.item, file.from.clone(), error));
+        }
+    };
+    let transfer_all = |files: &[File]| {
+        let portions = portions(files);
+        share(threads, portions.len(), progress, |index| {
+            for file in &files[portions[index].clone()] {
+                if !progress.go_on() {
+                    break;
+                }
+                transfer(file);
+            }
+        });
+    };
+    if slow_from {
+        small.sort_by_key(|file| file.id);
+        let room = room();
+        let mut rest = small.as_mut_slice();
+        while !rest.is_empty() && progress.go_on() {
+            let mut bytes = 0;
+            let fits = rest.iter().take(BATCH).take_while(|file| {
+                bytes += file.size;
+                bytes <= room
+            });
+            let fits = fits.count().max(1);
+            let (batch, later) = std::mem::take(&mut rest).split_at_mut(fits);
+            read_ahead(batch, progress);
+            batch.sort_by_key(|file| file.folder);
+            transfer_all(batch);
+            rest = later;
+        }
+    } else {
+        small.sort_by_key(|file| file.folder);
+        transfer_all(&small);
+    }
+    let few = if slow_from || slow_to { 1 } else { 2 };
+    share(few, large.len(), progress, |index| transfer(&large[index]));
     let failed = failed.into_inner().unwrap_or_default();
     for (index, item) in known.into_iter().enumerate() {
         let is_file = item.folders.is_empty();
@@ -456,6 +735,73 @@ mod tests {
         run(&[to.join("tree")], &from, &progress, true);
         assert_eq!(progress.files_done.load(Relaxed), 0);
         assert!(to.join(r"tree\deep\39.txt").exists());
+        std::fs::remove_dir_all(from.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn paths_may_be_long() {
+        let (from, to) = sandbox("long");
+        let deep =
+            (0..4).fold(from.join("tree"), |path, _| path.join("a long name ".repeat(6) + "x"));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("last.txt"), "far down").unwrap();
+        assert!(deep.as_os_str().len() > 300);
+        let (progress, outcome) = copy(&[from.join("tree")], &to);
+        assert!(outcome.left.is_empty() && progress.problem.lock().unwrap().is_none());
+        let there = to.join(deep.strip_prefix(&from).unwrap()).join("last.txt");
+        assert_eq!(std::fs::read_to_string(there).unwrap(), "far down");
+        let text = |path: &str| String::from_utf16_lossy(&long(Path::new(path)));
+        let name = "n".repeat(250);
+        assert_eq!(text(r"C:\short"), r"C:\short");
+        assert_eq!(text(&format!(r"C:\{name}")), format!(r"\\?\C:\{name}"));
+        assert_eq!(text(&format!(r"\\server\{name}")), format!(r"\\?\UNC\server\{name}"));
+        std::fs::remove_dir_all(from.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_tree_with_a_link_is_left_to_windows() {
+        let (from, to) = sandbox("link");
+        // Not followed: it leads back up.
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([from.join(r"tree\deep\up"), from.clone()])
+            .output();
+        assert!(made.unwrap().status.success());
+        let items = [from.join("tree"), from.join("one صورة.txt")];
+        let (_, outcome) = copy(&items, &to);
+        assert_eq!(outcome.left, items[..1]);
+        assert_eq!(outcome.done.len(), 1, "the others are copied all the same");
+        assert!(!to.join("tree").exists());
+        std::fs::remove_dir(from.join(r"tree\deep\up")).unwrap();
+        std::fs::remove_dir_all(from.parent().unwrap()).unwrap();
+    }
+
+    fn file(from: PathBuf, folder: usize) -> File {
+        File { from, to: PathBuf::new(), size: 1, item: 0, folder, id: 0 }
+    }
+
+    #[test]
+    fn threads_begin_in_different_folders() {
+        let files = |count: usize, folder| (0..count).map(move |_| file(PathBuf::new(), folder));
+        let files: Vec<File> = files(70, 3).chain(files(1, 5)).chain(files(40, 9)).collect();
+        let order = portions(&files);
+        assert_eq!(order, [0..32, 70..71, 71..103, 32..64, 103..111, 64..70]);
+        assert!(portions(&[]).is_empty());
+    }
+
+    #[test]
+    fn reading_ahead_changes_nothing() {
+        let (from, to) = sandbox("ahead");
+        std::fs::write(from.join("large"), vec![7u8; 700_000]).unwrap();
+        let mut files = vec![file(from.join("missing"), 0), file(from.join("large"), 0)];
+        files.extend((0..40).map(|n| file(from.join(format!(r"tree\deep\{n}.txt")), 1)));
+        let progress = Progress::new(false, to);
+        read_ahead(&files, &progress);
+        assert_eq!((progress.files_done.load(Relaxed), progress.bytes_done.load(Relaxed)), (0, 0));
+        let large = std::fs::File::open(from.join("large")).unwrap();
+        assert!(place(&large) >= 0);
+        assert!((16 << 20..=256 << 20).contains(&room()));
+        drop(large);
         std::fs::remove_dir_all(from.parent().unwrap()).unwrap();
     }
 

@@ -92,6 +92,9 @@ impl StartMenu {
             searcher.search(if wanted { &lower } else { "" });
         }
         self.selected.set(None);
+        self.resting.set(None);
+        self.below.set(None);
+        self.still.set(Some(rs_ui::monitor::cursor()));
         self.scroll.set(0.0);
         self.arrange();
     }

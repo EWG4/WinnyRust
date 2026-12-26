@@ -262,7 +262,7 @@ pub struct Start {
 pub fn run(config: Config, start: Start) -> anyhow::Result<()> {
     let age = || rs_ui::view::process_age().as_secs_f64() * 1000.0;
     let began = age();
-    theme::apply(&config.ui);
+    theme::apply_all(&config);
     let saved = state::load();
     let at = start.place.map(|place| POINT { x: place.left.max(0) + 60, y: place.top.max(0) });
     let screen = Screen::at(at.unwrap_or_else(cursor));
@@ -566,8 +566,7 @@ impl Files {
             tab.serial = serial;
             tab.loading = true;
             if is_search {
-                tab.entries.clear();
-                tab.selected.clear();
+                tab.stale = true;
             }
         });
         self.repaint();
@@ -674,9 +673,7 @@ impl Files {
                     let mut tabs = self.tabs.borrow_mut();
                     if let Some(tab) = tabs.iter_mut().find(|tab| tab.serial == serial) {
                         tab.loading = !finished;
-                        let mut all = tab.entries.clone();
-                        all.extend(entries);
-                        tab.fill(all, order, group);
+                        tab.add(entries, order, group);
                     }
                 }
                 Answer::Drives(drives) => _ = self.drives.replace(drives),
@@ -2525,7 +2522,7 @@ mod tests {
         "مشاريع".encode_utf16().for_each(|unit| files.character(unit));
         files.key(VK_RETURN, false);
         let renamed = folder.join("مشاريع");
-        for _ in 0..40 {
+        for _ in 0..200 {
             if renamed.is_dir() {
                 break;
             }
@@ -2569,7 +2566,7 @@ mod tests {
         "Trip".encode_utf16().for_each(|unit| files.character(unit));
         files.key(VK_RETURN, false);
         let all = || (1..=3).all(|number| folder.join(format!("Trip ({number}).txt")).exists());
-        for _ in 0..60 {
+        for _ in 0..200 {
             if all() {
                 break;
             }

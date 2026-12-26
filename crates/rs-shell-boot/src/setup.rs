@@ -199,24 +199,43 @@ fn copy_files(source: &Path, folder: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Virus scanners hold a program for a moment after it was written.
+pub fn patient<T>(mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const PAUSE: Duration = Duration::from_millis(50);
+    const TIMES: u32 = 60;
+    const SHARING_VIOLATION: i32 = 32;
+    for _ in 1..TIMES {
+        match work() {
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(SHARING_VIOLATION) =>
+            {
+                std::thread::sleep(PAUSE);
+            }
+            result => return result,
+        }
+    }
+    work()
+}
+
 /// Windows does not overwrite a program that is running, but lets it be renamed.
 fn replace(new: &Path, file: &Path) -> io::Result<()> {
     if fs::rename(new, file).is_ok() {
         return Ok(());
     }
     let old = unused(file, "old");
-    fs::rename(file, &old)?;
-    fs::rename(new, file).inspect_err(|_| _ = fs::rename(&old, file))
+    patient(|| fs::rename(file, &old))?;
+    patient(|| fs::rename(new, file)).inspect_err(|_| _ = patient(|| fs::rename(&old, file)))
 }
 
 /// This program cannot delete itself while it runs, but it can move itself out of the way.
 fn remove_files(folder: &Path, bin: &Path) {
     let names = FILES.iter().chain(&EXTRAS).map(|name| folder.join(name));
     for file in names.chain(old_files(folder)).filter(|file| file.exists()) {
-        if fs::remove_file(&file).is_err() {
-            let name = file.file_name().unwrap_or_default();
-            let _ = fs::rename(&file, unused(&bin.join(name), "old"));
-        }
+        let name = file.file_name().unwrap_or_default();
+        let _ = patient(|| {
+            fs::remove_file(&file).or_else(|_| fs::rename(&file, unused(&bin.join(name), "old")))
+        });
     }
 }
 
@@ -337,6 +356,25 @@ mod tests {
         drop(child.stdin.take());
         child.wait().unwrap();
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn somebody_else_may_hold_a_file_for_a_moment() {
+        let mut left = 3;
+        let mut busy = |kind: io::ErrorKind| {
+            patient(|| {
+                left -= 1;
+                if left > 0 { Err(kind.into()) } else { Ok(left) }
+            })
+        };
+        assert_eq!(busy(io::ErrorKind::PermissionDenied).unwrap(), 0);
+        left = 3;
+        let mut gone = || {
+            left -= 1;
+            Err::<(), _>(io::ErrorKind::NotFound.into())
+        };
+        assert!(patient(&mut gone).is_err());
+        assert_eq!(left, 2, "what will not get better is not tried again");
     }
 
     #[test]

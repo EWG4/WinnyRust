@@ -2,17 +2,18 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
     },
+    time::{Duration, Instant},
 };
 
 use rs_system::{
-    names::{Finder, Names},
+    names::{FactsOf, Finder, Names},
     search,
 };
 use rs_ui::image::{self, Icon};
@@ -311,8 +312,7 @@ fn list(
         Location::Shell { name, .. } => shellspace::read(name).map_err(std::io::Error::from),
         Location::Search { root, query } => {
             let cancelled = || newest.load(Ordering::Relaxed) != serial;
-            let names = finder.as_mut().and_then(Finder::ready);
-            search(root, names, query, show_hidden, &cancelled, &mut |entries, finished| {
+            search(root, finder, query, show_hidden, &cancelled, &mut |entries, finished| {
                 post.send(Answer::Found { serial, entries, finished });
             });
             return true;
@@ -321,67 +321,108 @@ fn list(
     post.send(Answer::Listing { serial, entries })
 }
 
-/// All names on this drive are known already, so only the facts have to be read.
+/// All names on this drive are known already, so only the facts have to be read. What was found
+/// before is not found again.
 fn from_names(
     names: &Names,
     filter: &Filter,
-    wanted: &[Vec<&str>],
+    root: &Path,
+    show_hidden: bool,
+    known: &mut HashSet<PathBuf>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    found: &mut dyn FnMut(Vec<Entry>, bool),
+) {
+    /// The first results come at once, then so many at a time that drawing them does not hold up
+    /// the rest.
+    const FIRST: Duration = Duration::from_millis(15);
+    const NEXT: Duration = Duration::from_millis(150);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for words in filter.names().unwrap_or_default() {
+        let hits = names.find(&words, Some(root), MAX_FOUND, cancelled);
+        paths.extend(hits.into_iter().map(|hit| hit.path).filter(|path| !known.contains(path)));
+    }
+    let mut seen = HashSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+    paths.truncate(MAX_FOUND.saturating_sub(known.len()));
+    let facts = FactsOf::read(paths.clone());
+    let (mut batch, mut last, mut pause) = (Vec::new(), Instant::now(), FIRST);
+    loop {
+        if cancelled() {
+            return;
+        }
+        match facts.next(pause) {
+            Ok((index, Some(facts))) => {
+                let path = &paths[index];
+                let Some(name) = path.file_name() else { continue };
+                let mut entry = entry::describe(path.clone(), name, &facts);
+                if (show_hidden || !entry.hidden) && filter.matches(&entry) {
+                    entry.origin = path.parent().map(|folder| folder.display().to_string());
+                    known.insert(path.clone());
+                    batch.push(entry);
+                }
+            }
+            Ok((_, None)) | Err(false) => {}
+            Err(true) => break,
+        }
+        if !batch.is_empty() && last.elapsed() > pause {
+            found(std::mem::take(&mut batch), false);
+            (last, pause) = (Instant::now(), NEXT);
+        }
+    }
+    found(batch, false);
+}
+
+/// First from the names as they were written down, then again with what has changed since.
+fn from_finder(
+    finder: &mut Finder,
+    filter: &Filter,
     root: &Path,
     show_hidden: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
     found: &mut dyn FnMut(Vec<Entry>, bool),
-) {
-    let mut hits = Vec::new();
-    for words in wanted {
-        hits.extend(names.find(words, Some(root), MAX_FOUND, cancelled));
+) -> bool {
+    const STEP: Duration = Duration::from_millis(10);
+    if finder.names().is_none_or(|names| !names.covers(root)) {
+        return false;
     }
-    if wanted.len() > 1 {
-        let mut seen = std::collections::HashSet::new();
-        hits.retain(|hit| seen.insert(hit.path.clone()));
-        hits.sort_by_key(|hit| hit.rank);
-    }
-    let (mut batch, mut last) = (Vec::new(), std::time::Instant::now());
-    for hit in hits.into_iter().take(MAX_FOUND) {
-        if cancelled() {
-            return;
+    let mut known = HashSet::new();
+    let mut again = true;
+    finder.look();
+    loop {
+        if again && let Some(names) = finder.names() {
+            from_names(names, filter, root, show_hidden, &mut known, cancelled, found);
         }
-        let (Some(name), Ok(facts)) = (hit.path.file_name(), std::fs::symlink_metadata(&hit.path))
-        else {
-            continue;
-        };
-        let mut entry = entry::describe(hit.path.clone(), name, &facts);
-        if (show_hidden || !entry.hidden) && filter.matches(&entry) {
-            entry.origin = hit.path.parent().map(|folder| folder.display().to_string());
-            batch.push(entry);
+        if cancelled() || !finder.is_busy() {
+            break;
         }
-        if !batch.is_empty() && last.elapsed().as_millis() > 100 {
-            found(std::mem::take(&mut batch), false);
-            last = std::time::Instant::now();
-        }
+        std::thread::sleep(STEP);
+        again = finder.step();
     }
     if !cancelled() {
-        found(batch, true);
+        found(Vec::new(), true);
     }
+    true
 }
 
 /// Every word has to be in the name. `*.pdf` finds an extension.
 fn search(
     root: &Path,
-    names: Option<&Names>,
+    finder: &mut Option<Finder>,
     query: &str,
     show_hidden: bool,
     cancelled: &(dyn Fn() -> bool + Sync),
     found: &mut dyn FnMut(Vec<Entry>, bool),
 ) {
     let filter = Filter::new(query);
-    if let Some(names) = names.filter(|names| names.covers(root))
-        && let Some(wanted) = filter.names()
+    if filter.names().is_some()
+        && let Some(finder) = finder
+        && from_finder(finder, &filter, root, show_hidden, cancelled, found)
     {
-        return from_names(names, &filter, &wanted, root, show_hidden, cancelled, found);
+        return;
     }
     let mut folders = std::collections::VecDeque::from([root.to_owned()]);
     let (mut batch, mut total) = (Vec::new(), 0);
-    let mut known = std::collections::HashSet::new();
+    let mut known = HashSet::new();
     // Windows may know the answer already. The rest is looked at all the same: not every folder
     // is in its index.
     if !query.contains([':', '*']) {
@@ -404,7 +445,7 @@ fn search(
             found(std::mem::take(&mut batch), false);
         }
     }
-    let mut last = std::time::Instant::now();
+    let mut last = Instant::now();
     while let Some(folder) = folders.pop_front() {
         if cancelled() {
             return;
@@ -429,7 +470,7 @@ fn search(
         // Often enough to look alive.
         if !batch.is_empty() && last.elapsed().as_millis() > 150 {
             found(std::mem::take(&mut batch), false);
-            last = std::time::Instant::now();
+            last = Instant::now();
         }
     }
     found(batch, true);
@@ -448,7 +489,7 @@ mod tests {
         }
         let names = |query: &str| {
             let mut names = Vec::new();
-            search(&root, None, query, false, &|| false, &mut |entries, _| {
+            search(&root, &mut None, query, false, &|| false, &mut |entries, _| {
                 names.extend(entries.into_iter().map(|entry| entry.name));
             });
             names.sort();
@@ -457,7 +498,7 @@ mod tests {
         assert_eq!(names("report"), ["Deep Report", "Final REPORT.pdf", "report 2026.pdf"]);
         assert_eq!(names("*.pdf final"), ["Final REPORT.pdf"]);
         let mut called = false;
-        search(&root, None, "report", false, &|| true, &mut |_, _| called = true);
+        search(&root, &mut None, "report", false, &|| true, &mut |_, _| called = true);
         assert!(!called, "a cancelled search stays silent");
         std::fs::remove_dir_all(&root).unwrap();
     }

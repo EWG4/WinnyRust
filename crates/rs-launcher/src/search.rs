@@ -53,12 +53,21 @@ impl Search {
 }
 
 /// Rows of the settings are whole sentences, in which nearly every word can be found letter by
-/// letter. There the words themselves have to be in it.
+/// letter. There the words themselves have to be in it. "trip" is not a question for "Internet
+/// Options|proxy" either, but "contrl" is one for "Control Panel": other tools and commands need a
+/// word that begins the same way.
 fn is_scattered(entry: &Entry, query: &str) -> bool {
-    entry.launch.starts_with("ms-settings:")
-        && entry.hidden
-        && query.chars().count() > 3
-        && !query.split_whitespace().all(|word| entry.name.to_lowercase().contains(word))
+    if query.chars().count() <= 3 || matches!(entry.kind, Kind::App | Kind::Store) {
+        return false;
+    }
+    let name = entry.name.to_lowercase();
+    if query.split_whitespace().all(|word| name.contains(word)) {
+        return false;
+    }
+    let is_sentence = entry.launch.starts_with("ms-settings:") && entry.hidden;
+    let start: String = query.chars().take(3).collect();
+    let mut words = name.split(|sign: char| !sign.is_alphanumeric());
+    is_sentence || !words.any(|word| word.starts_with(&start))
 }
 
 /// On the scale of the matcher, where each matched character is worth about 16 to 26.
@@ -102,7 +111,7 @@ mod tests {
     }
 
     fn search(query: &str) -> Vec<&'static str> {
-        const NAMES: [(&str, Kind); 9] = [
+        const NAMES: [(&str, Kind); 11] = [
             ("Steam", Kind::App),
             ("Uninstall Steam", Kind::App),
             ("Visual Studio Code", Kind::App),
@@ -112,6 +121,8 @@ mod tests {
             ("cmdkey", Kind::Command),
             ("الحاسبة", Kind::Store),
             ("Windows Update|updates", Kind::Tool),
+            ("Internet Options|proxy inetcpl", Kind::Tool),
+            ("Control Panel", Kind::Tool),
         ];
         let entries: Vec<Entry> = NAMES
             .iter()
@@ -136,6 +147,8 @@ mod tests {
         assert_eq!(search("cmd"), ["cmd", "cmdkey"]);
         assert_eq!(search("حاسبة"), ["الحاسبة"]);
         assert_eq!(search("updates"), ["Windows Update|updates"], "by a hidden word");
+        assert_eq!(search("contrl"), ["Control Panel"]);
+        assert!(search("trip").is_empty(), "the letters alone are not enough");
         assert!(search("zzz").is_empty() && search(" ").is_empty());
     }
 }

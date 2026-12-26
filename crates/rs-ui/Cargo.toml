@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 default = ["kit"]
-# Off for rs-shell-boot, which only needs the `window` module.
+# Every program here needs it.
 kit = ["dep:rs-ipc"]
 
 [dependencies]

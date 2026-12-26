@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use rs_system::{names::Names, search};
+use rs_system::{
+    names::{FactsOf, Names},
+    search,
+};
 use windows::{
     Win32::{
         System::Com::CoTaskMemFree,
@@ -70,10 +73,10 @@ fn is_dull(name: &str) -> bool {
     name.starts_with(['.', '$']) || ["AppData", "node_modules", "__pycache__"].contains(&name)
 }
 
-/// Calls `found` with everything so far, best first, whenever there is more.
+/// Without the names of the drives. Calls `found` with everything so far, best first, whenever
+/// there is more.
 pub fn search(
     roots: &[PathBuf],
-    names: Option<&Names>,
     query: &str,
     cancelled: &(dyn Fn() -> bool + Sync),
     found: &mut dyn FnMut(&[Found]),
@@ -83,24 +86,8 @@ pub fn search(
     if words.is_empty() {
         return;
     }
-    if let Some(names) = names {
-        let mut list = from_names(names, &words, cancelled);
-        sort(&mut list, &query);
-        if cancelled() {
-            return;
-        }
-        found(&list);
-        let known: HashSet<PathBuf> = list.iter().map(|found| found.path.clone()).collect();
-        let more = from_index(&query, &words);
-        list.extend(more.into_iter().filter(|found| !known.contains(&found.path)));
-        sort(&mut list, &query);
-        if !cancelled() {
-            found(&list);
-        }
-        return;
-    }
     let started = Instant::now();
-    let (mut list, mut told) = (from_index(&query, &words), Instant::now());
+    let (mut list, mut told) = (from_index(&query), Instant::now());
     if !list.is_empty() {
         sort(&mut list, &query);
         found(&list);
@@ -135,33 +122,77 @@ pub fn search(
     }
 }
 
-/// From all drives, with the facts of the best ones.
-fn from_names(names: &Names, words: &[&str], cancelled: &(dyn Fn() -> bool + Sync)) -> Vec<Found> {
-    let hits = names.find(words, None, 6 * MOST, cancelled);
-    let found = hits.into_iter().filter_map(|hit| {
-        let facts = std::fs::metadata(&hit.path).ok()?;
-        (facts.file_attributes() & HIDDEN_OR_SYSTEM == 0).then_some(())?;
-        Some(Found {
-            name: hit.path.file_name()?.to_string_lossy().into_owned(),
-            path: hit.path,
-            is_dir: hit.is_dir,
-            size: facts.len(),
-            modified: facts.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            inside: false,
-            dull: hit.rank >= 10,
+/// From the names of all drives. They are there at once; their facts, which decide about the
+/// order, usually as well. A drive that has to wake up first is not waited for: then `found` is
+/// called a second time.
+pub fn from_names(
+    names: &Names,
+    query: &str,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    found: &mut dyn FnMut(&[Found]),
+) {
+    /// Nobody notices this.
+    const SOON: Duration = Duration::from_millis(25);
+    const STEP: Duration = Duration::from_millis(20);
+    let query = query.trim().to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let hits = names.find(&words, None, 6 * MOST, cancelled);
+    let mut list: Vec<Option<Found>> = hits
+        .iter()
+        .map(|hit| {
+            Some(Found {
+                name: hit.path.file_name()?.to_string_lossy().into_owned(),
+                path: hit.path.clone(),
+                is_dir: hit.is_dir,
+                size: 0,
+                modified: SystemTime::UNIX_EPOCH,
+                inside: false,
+                dull: hit.rank >= 10,
+            })
         })
-    });
-    found.collect()
+        .collect();
+    let tell = |list: &[Option<Found>], found: &mut dyn FnMut(&[Found])| {
+        let mut list: Vec<Found> = list.iter().flatten().cloned().collect();
+        sort(&mut list, &query);
+        found(&list);
+    };
+    let facts = FactsOf::read(hits.into_iter().map(|hit| hit.path).collect());
+    let started = Instant::now();
+    let mut told = false;
+    loop {
+        if cancelled() {
+            return;
+        }
+        let wait = if told { STEP } else { SOON.saturating_sub(started.elapsed()) };
+        match facts.next(wait) {
+            Ok((index, Some(facts))) if facts.file_attributes() & HIDDEN_OR_SYSTEM == 0 => {
+                if let Some(item) = &mut list[index] {
+                    item.size = facts.len();
+                    item.modified = facts.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                }
+            }
+            // It is gone, or not meant to be seen.
+            Ok((index, _)) => list[index] = None,
+            Err(true) => return tell(&list, found),
+            Err(false) if !told => {
+                tell(&list, found);
+                told = true;
+            }
+            Err(false) => {}
+        }
+    }
 }
 
 /// What Windows knows already: first by name, then by what is written inside. Nothing if its
 /// search is switched off.
-fn from_index(query: &str, words: &[&str]) -> Vec<Found> {
-    if cfg!(test) {
+pub fn from_index(query: &str) -> Vec<Found> {
+    let query = query.trim().to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if cfg!(test) || words.is_empty() {
         return Vec::new();
     }
     let ask = |inside: bool| {
-        search::find(query, None, inside, MOST)
+        search::find(&query, None, inside, MOST)
             .inspect_err(|error| tracing::debug!(%error, "no search index"))
             .unwrap_or_default()
     };
@@ -226,6 +257,13 @@ fn look_into(
     }
 }
 
+/// Adds what the index of Windows knows besides, best first.
+pub fn merge(list: &mut Vec<Found>, more: Vec<Found>, query: &str) {
+    let known: HashSet<PathBuf> = list.iter().map(|found| found.path.clone()).collect();
+    list.extend(more.into_iter().filter(|found| !known.contains(&found.path)));
+    sort(list, &query.trim().to_lowercase());
+}
+
 fn sort(list: &mut Vec<Found>, query: &str) {
     list.sort_by_cached_key(|found| {
         let name = found.name.to_lowercase();
@@ -260,7 +298,7 @@ mod tests {
         let names = |query: &str| {
             let mut names = Vec::new();
             let roots = [root.clone(), root.clone()];
-            search(&roots, None, query, &|| false, &mut |list| {
+            search(&roots, query, &|| false, &mut |list| {
                 names = list.iter().map(|found| found.name.clone()).collect();
             });
             names
@@ -269,7 +307,7 @@ mod tests {
         assert_eq!(names("BUDGET xlsx"), ["my budget.xlsx"]);
         assert!(names(" ").is_empty());
         let mut called = false;
-        search(std::slice::from_ref(&root), None, "budget", &|| true, &mut |_| called = true);
+        search(std::slice::from_ref(&root), "budget", &|| true, &mut |_| called = true);
         assert!(!called, "a cancelled search stays silent");
         std::fs::remove_dir_all(&root).unwrap();
     }

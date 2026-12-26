@@ -3,6 +3,10 @@
 A desktop shell for Windows 11, written in Rust. It takes the place of `explorer.exe`: taskbar, Start and
 search, desktop, file manager, settings and task manager.
 
+[![The video: one search in File Explorer and in WinnyRust, colors, copying](docs/video/preview.gif)](docs/video/winnyrust.mp4)
+
+**[Watch the video with sound](docs/video/winnyrust.mp4)** (1 minute). [How the times were measured](docs/phase-21.md).
+
 ![The desktop](docs/images/desktop.png)
 
 - Draws on the processor. No video memory of its own, no web views, no .NET.
@@ -37,7 +41,14 @@ as wide as the screen.
 
 ## Files
 
-Tabs, recent files and favorites, search, preview, and its own engine for copying many files.
+Tabs, recent files and favorites, preview, and its own engines for searching and copying:
+
+| | File Explorer | WinnyRust |
+|---|---|---|
+| Find "trip" on all of `C:`, in a virtual machine, until the files are in the window | 42 s | 0.3 s |
+| Copy 5,000 small files, Ryzen 9 with NVMe | 28 s | 1.0 s |
+
+[How this was measured](docs/phase-21.md). One large file takes as long as with Windows.
 
 ![File manager](docs/images/files.png)
 
