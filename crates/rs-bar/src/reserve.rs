@@ -113,6 +113,21 @@ impl Reserve {
         self.reservation
     }
 
+    /// Windows may forget the work area when a program changes the resolution. `true` if it had
+    /// to be set again.
+    pub fn renew(&self) -> bool {
+        if matches!(self.reservation, Reservation::AppBar { .. }) || self.released.get() {
+            return false;
+        }
+        let wanted = remainder(self.screen, self.edge, if self.autohide { 0 } else { self.height });
+        let screens = monitors::all();
+        let lost = screens.iter().any(|now| now.rect == self.screen && now.work != wanted);
+        if lost {
+            set_work_area(wanted);
+        }
+        lost
+    }
+
     /// Where the bar belongs now. `current` is where it is.
     pub fn position(&self, current: Option<RECT>) -> RECT {
         if self.autohide || matches!(self.reservation, Reservation::WorkArea { .. }) {

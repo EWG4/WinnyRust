@@ -31,6 +31,7 @@ use rs_ui::{
 use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
             DataExchange::AddClipboardFormatListener,
@@ -131,6 +132,7 @@ const HIDE_TIMER: usize = 16;
 const SLIDE_TIMER: usize = 17;
 const DEVICE_TIMER: usize = 18;
 const PEEK_TIMER: usize = 19;
+const DISPLAY_TIMER: usize = 20;
 /// Until Windows has decided whether a new device works, in milliseconds.
 const DEVICE_DELAY: u32 = 1500;
 
@@ -153,6 +155,8 @@ const SWITCH_PATIENCE: Duration = Duration::from_millis(110);
 const REFRESH_DELAY: u32 = 30;
 /// Display changes arrive in several steps; the last one counts.
 const REBUILD_DELAY: u32 = 300;
+/// A game gives the resolution of the desktop back a moment after it has lost the keyboard.
+const AFTER_GAME_DELAY: u32 = 900;
 const TOOLTIP_DELAY: u32 = 400;
 const LOAD_INTERVAL: u32 = 2000;
 /// How long a volume key shows the new level.
@@ -185,6 +189,10 @@ struct App {
     config: RefCell<Config>,
     hooks: RefCell<Option<Hooks>>,
     bars: RefCell<Vec<Rc<Bar>>>,
+    /// All screens at the time when the bars were made.
+    screens: RefCell<Vec<monitors::Monitor>>,
+    /// The last fullscreen window. When it comes back, the bar goes at once.
+    last_game: Cell<HWND>,
     windows: RefCell<Vec<WindowInfo>>,
     /// Programs behind the windows, by window handle, with the number of times asked.
     apps: RefCell<HashMap<isize, (u8, Option<AppInfo>)>>,
@@ -410,6 +418,8 @@ pub fn run(config: Config, mode: RunMode, pipe: &str) -> anyhow::Result<()> {
         config: RefCell::new(config),
         hooks: RefCell::default(),
         bars: RefCell::default(),
+        screens: RefCell::default(),
+        last_game: Cell::default(),
         windows: RefCell::default(),
         apps: RefCell::default(),
         pins: RefCell::default(),
@@ -605,7 +615,11 @@ impl App {
                     self.shortcut(hwnd, shortcut);
                 }
             }
-            WM_APP_REBUILD | WM_DISPLAYCHANGE => set_timer(hwnd, REBUILD_TIMER, REBUILD_DELAY),
+            WM_APP_REBUILD => set_timer(hwnd, REBUILD_TIMER, REBUILD_DELAY),
+            WM_DISPLAYCHANGE => {
+                self.center_switcher();
+                set_timer(hwnd, DISPLAY_TIMER, REBUILD_DELAY);
+            }
             WM_TIMER => match w.0 {
                 SWITCH_TIMER => self.follow_alt(hwnd),
                 CLOCK_TIMER => self.tick(hwnd),
@@ -617,6 +631,10 @@ impl App {
                 REBUILD_TIMER => {
                     stop_timer(hwnd, REBUILD_TIMER);
                     self.rebuild(hwnd);
+                }
+                DISPLAY_TIMER => {
+                    stop_timer(hwnd, DISPLAY_TIMER);
+                    self.check_screens(hwnd);
                 }
                 TOOLTIP_TIMER => {
                     stop_timer(hwnd, TOOLTIP_TIMER);
@@ -2303,9 +2321,12 @@ impl App {
         let mut returned = false;
         for bar in self.bars() {
             let before = bar.yielded_to.get();
-            let mut now = fullscreen::find(&bar.monitor, foreground.as_ref(), before);
+            // A game may have changed the resolution, and the bar waits with that.
+            let monitor = monitors::Monitor::query(bar.monitor.handle).unwrap_or(bar.monitor);
+            let mut now = fullscreen::find(&monitor, foreground.as_ref(), before);
             if before.is_none()
                 && let Some(window) = now
+                && window != self.last_game.get()
             {
                 let since = match bar.yield_candidate.get() {
                     Some((candidate, since)) if candidate == window => since,
@@ -2322,6 +2343,7 @@ impl App {
             bar.yielded_to.set(now);
             match (before, now) {
                 (None, Some(window)) => {
+                    self.last_game.set(window);
                     let class = windows_list::class_name(window);
                     tracing::info!(?window, class, "yielding to a fullscreen window");
                     self.close_preview();
@@ -2337,6 +2359,47 @@ impl App {
         }
         if returned {
             self.tick(hwnd); // the clock stood still
+            set_timer(hwnd, DISPLAY_TIMER, AFTER_GAME_DELAY);
+        }
+    }
+
+    fn center_switcher(&self) {
+        let switching = self.switching.borrow();
+        let Some(window) = switching.as_ref().and_then(|switching| switching.window.as_ref())
+        else {
+            return;
+        };
+        // SAFETY: our own live window.
+        let screen = unsafe { MonitorFromWindow(window.hwnd(), MONITOR_DEFAULTTONEAREST) };
+        if let Some(monitor) = monitors::Monitor::query(screen) {
+            window.center(&monitor);
+        }
+    }
+
+    /// Games in exclusive fullscreen report a change of the screen every time they come and go,
+    /// mostly without any. New bars would then flash over the game and take it out of fullscreen.
+    fn check_screens(&self, hwnd: HWND) {
+        let now = monitors::all();
+        let bars = self.bars();
+        let fits = {
+            let before = self.screens.borrow();
+            let is_same = |(old, new): (&monitors::Monitor, &monitors::Monitor)| {
+                // Below a game nobody sees the bar. When the game goes, this is asked again.
+                let waits = |bar: &Rc<Bar>| {
+                    bar.monitor.handle == new.handle && bar.yielded_to.get().is_some()
+                };
+                old.is_same_screen(new) || (old.handle == new.handle && bars.iter().any(waits))
+            };
+            before.len() == now.len() && before.iter().zip(&now).all(is_same)
+        };
+        if !fits {
+            return self.rebuild(hwnd);
+        }
+        let renewed =
+            bars.iter().filter(|bar| bar.yielded_to.get().is_none() && bar.renew_space()).count();
+        if renewed > 0 {
+            tracing::info!("the work area was lost");
+            actions::refit_maximized(&self.windows.borrow());
         }
     }
 
@@ -2379,6 +2442,12 @@ impl App {
         }
         self.close_preview();
         self.close_flyout();
+        stop_timer(hwnd, DISPLAY_TIMER);
+        let games: Vec<_> = self
+            .bars()
+            .iter()
+            .filter_map(|bar| Some((bar.monitor.handle, bar.yielded_to.get()?)))
+            .collect();
         self.remove_bars();
         let config = self.config.borrow().bar.clone();
         let clock = clock::now(config.show_seconds);
@@ -2386,10 +2455,17 @@ impl App {
         self.centered.set(taskbar_is_centered());
         self.claim_taskbar(hwnd);
         let active = actions::active_window();
-        for monitor in monitors::all() {
+        let foreground = Foreground::query();
+        let screens = monitors::all();
+        self.screens.replace(screens.clone());
+        for monitor in screens {
             if !config.all_monitors && !monitor.primary {
                 continue;
             }
+            let known = games.iter().find(|(screen, _)| *screen == monitor.handle);
+            let known = known.map(|(_, game)| *game);
+            let game = fullscreen::find(&monitor, foreground.as_ref(), known)
+                .filter(|&window| known == Some(window) || window == self.last_game.get());
             let model = self.model_for(&monitor, active);
             let announce = |reservation| self.send(Request::Reserve(reservation));
             let created = Bar::create(
@@ -2401,6 +2477,7 @@ impl App {
                 config.height,
                 config.autohide,
                 model,
+                game,
                 announce,
             );
             match created {

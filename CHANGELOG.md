@@ -1,5 +1,13 @@
 # Changes
 
+## 0.1.8
+
+**Games in full screen**
+
+- The taskbar no longer flashes over the game when you leave it with Alt+Tab and come back. Games in exclusive full screen report a new screen each time, and the taskbar was built again on every report. Now it is built again only when the screen really changed.
+- The taskbar goes away at once when you return to a game it already knows. In a game with another resolution it can stay for up to half a second, until the screen has switched.
+- The Alt+Tab list moves back to the middle when the resolution changes while it is open.
+
 ## 0.1.7
 
 **Rusty Player**, the new media player

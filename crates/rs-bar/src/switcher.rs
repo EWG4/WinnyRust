@@ -11,7 +11,7 @@ use rs_ui::{
     motion::Feel,
     painter::{Align, Painter},
     theme,
-    view::{Button, Input, View, ViewOptions, ViewWindow, request_repaint},
+    view::{Button, Input, View, ViewOptions, ViewWindow, content_rect, request_repaint},
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -70,6 +70,12 @@ fn shape(hwnd: HWND) -> f32 {
     let _ = unsafe { GetWindowPlacement(hwnd, &mut placement) };
     let RECT { left, top, right, bottom } = placement.rcNormalPosition;
     if bottom - top < 10 { 1.6 } else { (right - left) as f32 / (bottom - top) as f32 }
+}
+
+fn centered(area: RECT, width: i32, height: i32) -> RECT {
+    let left = (area.left + area.right - width) / 2;
+    let top = (area.top + area.bottom - height) / 2;
+    RECT { left, top, right: left + width, bottom: top + height }
 }
 
 /// The size of the card and the place of each window in it. Rows are centered.
@@ -169,9 +175,7 @@ impl Switcher {
             (width, height) = (wide, height.max(EDGE + 60.0) + DESKTOPS);
         }
         let (width, height) = (screen.px(width), screen.px(height));
-        let left = (area.left + area.right - width) / 2;
-        let top = (area.top + area.bottom - height) / 2;
-        let place = RECT { left, top, right: left + width, bottom: top + height };
+        let place = centered(area, width, height);
         let view = Rc::new(Tiles {
             app,
             message,
@@ -208,6 +212,17 @@ impl Switcher {
         // SAFETY: our own live window.
         let _ = unsafe { SetForegroundWindow(window.hwnd()) };
         Ok(Self { thumbnails, window })
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.window.hwnd()
+    }
+
+    /// To the middle of a screen that has changed: a game in front goes back to the resolution of
+    /// the desktop once the switcher has the keyboard.
+    pub fn center(&self, monitor: &Monitor) {
+        let RECT { left, top, right, bottom } = content_rect(self.window.hwnd());
+        self.window.place(centered(monitor.work, right - left, bottom - top));
     }
 
     pub fn choose(&self, index: usize) {

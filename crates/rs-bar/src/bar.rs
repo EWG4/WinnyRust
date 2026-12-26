@@ -246,6 +246,7 @@ struct Strip {
 }
 
 impl Bar {
+    /// `behind` is a fullscreen window on this screen: then the bar does not appear yet.
     #[expect(clippy::too_many_arguments)]
     pub fn create(
         app: HWND,
@@ -256,6 +257,7 @@ impl Bar {
         height: u32,
         autohide: bool,
         model: Model,
+        behind: Option<HWND>,
         announce: impl FnOnce(Reservation),
     ) -> anyhow::Result<Self> {
         let strip = Rc::new(Strip {
@@ -320,11 +322,13 @@ impl Bar {
             monitor,
             rect: Cell::default(),
             slide: Cell::default(),
-            yielded_to: Cell::new(None),
+            yielded_to: Cell::new(behind),
             yield_candidate: Cell::new(None),
         };
         bar.update_position(None);
-        bar.show();
+        if behind.is_none() {
+            bar.show();
+        }
         Ok(bar)
     }
 
@@ -332,6 +336,11 @@ impl Bar {
     pub fn retire(&self) {
         self.reserve.release();
         self.hide();
+    }
+
+    /// See [`Reserve::renew`].
+    pub fn renew_space(&self) -> bool {
+        self.reserve.renew()
     }
 
     pub fn reservation(&self) -> Reservation {

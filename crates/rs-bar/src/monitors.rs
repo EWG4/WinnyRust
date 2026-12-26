@@ -25,6 +25,12 @@ pub struct Monitor {
 }
 
 impl Monitor {
+    /// Whether a bar made for `self` still fits, whatever part of the screen is reserved.
+    pub fn is_same_screen(&self, now: &Self) -> bool {
+        let facts = |of: &Self| (of.handle, of.rect, of.dpi, of.primary);
+        facts(self) == facts(now)
+    }
+
     pub fn scale(&self) -> f32 {
         self.dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32
     }
