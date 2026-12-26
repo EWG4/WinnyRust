@@ -1,6 +1,12 @@
 //! Starting programs.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use crate::{host, redirect};
 
@@ -13,12 +19,16 @@ pub fn replace_explorer(replace: bool) {
 
 use windows::{
     Win32::{
+        Foundation::ERROR_FILE_NOT_FOUND,
         Storage::FileSystem::GetLongPathNameW,
+        System::Com::CoTaskMemFree,
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         UI::{
             Shell::{
-                IShellItem, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC,
-                SHCreateItemFromParsingName, SHCreateItemFromRelativeName, SHELLEXECUTEINFOW,
+                BHID_EnumItems, IEnumShellItems, ILFree, ILGetSize, IShellItem,
+                SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC,
+                SHCreateItemFromIDList, SHCreateItemFromParsingName, SHCreateItemFromRelativeName,
+                SHELLEXECUTEINFOW, SHGetIDListFromObject, SIGDN_DESKTOPABSOLUTEPARSING,
                 ShellExecuteExW,
             },
             WindowsAndMessaging::SW_SHOWNORMAL,
@@ -115,6 +125,11 @@ pub fn keeps_recent_files() -> bool {
 
 pub fn launch_with(what: &str, arguments: &str) -> windows::core::Result<()> {
     launch_quietly(what, arguments, 0)
+}
+
+/// The same for what nobody has just asked for. Windows shows no message if it cannot be started.
+pub fn launch_unasked(what: &str, arguments: &str) -> windows::core::Result<()> {
+    launch_quietly(what, arguments, SEE_MASK_FLAG_NO_UI)
 }
 
 /// The file that a shortcut leads to, such as one in the list of recent files. The program for it
@@ -437,6 +452,9 @@ pub fn item(name: &str) -> windows::core::Result<IShellItem> {
         // SAFETY: the string outlives the call.
         unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(name), None) }
     };
+    if is_on_device(name) {
+        return known_item(name).or_else(|| find(name).ok()).map_or_else(|| look_for(name), Ok);
+    }
     find(name).or_else(|error| {
         if (name.contains(':') && !name.starts_with("::{")) || name.starts_with('\\') {
             // Windows does not always look into an archive by itself.
@@ -452,6 +470,71 @@ pub fn item(name: &str) -> windows::core::Result<IShellItem> {
             .or_else(|_| find(&format!(r"shell:AppsFolder\{name}")))
             .map_err(|_| error)
     })
+}
+
+/// Where the things on phones and cameras are, by their names: as bytes, since every thread needs
+/// interfaces of its own. Windows gives them names, but does not find them again by those.
+static ON_DEVICES: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
+
+/// This PC, then the path of the device itself.
+pub fn is_on_device(name: &str) -> bool {
+    name.starts_with("::{") && name.contains(r"}\\\?\")
+}
+
+/// So that [`item`] finds it at once. Only for what is on a device.
+pub fn keep_item(name: &str, item: &IShellItem) {
+    const MOST: usize = 50_000;
+    if !is_on_device(name) {
+        return;
+    }
+    // SAFETY: the interface is alive. The list is copied with the size Windows gives, then freed.
+    let bytes = unsafe {
+        let Ok(id) = SHGetIDListFromObject(item) else { return };
+        let bytes = std::slice::from_raw_parts(id.cast::<u8>(), ILGetSize(Some(id)) as usize);
+        let bytes = bytes.to_vec();
+        ILFree(Some(id));
+        bytes
+    };
+    if let Ok(mut known) = ON_DEVICES.lock() {
+        let known = known.get_or_insert_with(HashMap::new);
+        if known.len() >= MOST {
+            known.clear();
+        }
+        known.insert(name.to_owned(), bytes);
+    }
+}
+
+fn known_item(name: &str) -> Option<IShellItem> {
+    let bytes = ON_DEVICES.lock().ok()?.as_ref()?.get(name)?.clone();
+    // SAFETY: a complete list as Windows made it, which outlives the call.
+    unsafe { SHCreateItemFromIDList(bytes.as_ptr().cast()) }.ok()
+}
+
+/// Goes there from folder to folder, as when somebody opens a new window.
+fn look_for(name: &str) -> windows::core::Result<IShellItem> {
+    let missing = || windows::core::Error::from_hresult(ERROR_FILE_NOT_FOUND.to_hresult());
+    let (parent, _) = name.rsplit_once('\\').ok_or_else(missing)?;
+    if !is_on_device(parent) {
+        return Err(missing());
+    }
+    let parent = item(parent)?;
+    // SAFETY: COM is initialized on this thread, the slice is valid for each call, and the text is
+    // copied, then released.
+    unsafe {
+        let items: IEnumShellItems = parent.BindToHandler(None, &BHID_EnumItems)?;
+        loop {
+            let mut next = [None];
+            items.Next(&mut next, None)?;
+            let [Some(item)] = next else { return Err(missing()) };
+            let text = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)?;
+            let found = String::from_utf16_lossy(text.as_wide());
+            CoTaskMemFree(Some(text.0.cast()));
+            keep_item(&found, &item);
+            if found == name {
+                return Ok(item);
+            }
+        }
+    }
 }
 
 /// Fills in `%SystemRoot%` and the like.

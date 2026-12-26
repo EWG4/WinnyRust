@@ -455,6 +455,24 @@ impl Files {
                 }
             }
             y += (drives.len() as f32 / columns).ceil() * 92.0 + 16.0;
+            let devices = self.devices.borrow();
+            if !devices.is_empty() {
+                heading(p, y, "Devices");
+                y += 42.0;
+            }
+            for (index, device) in devices.iter().enumerate() {
+                let (column, row) = (index as f32 % columns, (index as f32 / columns).floor());
+                let card =
+                    rect(inner.x + column * width, y + row * 72.0, width, 72.0).inset(4.0, 4.0);
+                p.card(card, 18.0);
+                p.button(card, 18.0, Id::Device(index));
+                self.mark(p, card, 18.0, Id::Device(index));
+                let icon = rect(card.x + 14.0, card.y, 36.0, card.h).middle(36.0, 36.0);
+                self.place_icon(p, icon, &device.location());
+                let text = card.skip_left(62.0).skip_right(14.0);
+                p.label(text, &device.title, theme::STRONG, theme::text(), Align::Left);
+            }
+            y += (devices.len() as f32 / columns).ceil() * 72.0;
             self.content_height.set(y + scroll - area.y);
         });
         p.scroll_bar(area, scroll, self.content_height.get(), Id::ScrollBar);

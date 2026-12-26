@@ -120,12 +120,13 @@ fn run(item: &Item) {
         return;
     }
     let result = match &item.action {
-        Action::File(path) => shell::launch(&path.display().to_string()),
+        Action::File(path) => shell::launch_unasked(&path.display().to_string(), ""),
         // CreateProcess cannot ask for elevation or look up registered program names, and the
-        // shell can. On the other hand it needs the program and its arguments separately.
+        // shell can. On the other hand it needs the program and its arguments separately. Some
+        // programs keep other things here, such as numbers, which Windows ignores as well.
         Action::Command(command) => create_process(command).or_else(|_| {
             let (program, arguments) = split_command(command, |path| Path::new(path).is_file());
-            shell::launch_with(&program, &arguments)
+            shell::launch_unasked(&program, &arguments)
         }),
     };
     match result {

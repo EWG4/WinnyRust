@@ -50,6 +50,7 @@ pub enum Answer {
         finished: bool,
     },
     Drives(Vec<Drive>),
+    Devices(Vec<shellspace::Device>),
     Facts(Facts),
     /// The size of a folder, so far.
     Total(Total),
@@ -99,6 +100,7 @@ struct Picture {
 pub struct Worker {
     lists: Sender<List>,
     drives: Sender<()>,
+    devices: Sender<()>,
     /// Pictures of drives and usual folders.
     places: Sender<Look>,
     notes: Sender<Note>,
@@ -201,13 +203,19 @@ impl Worker {
                 known = places::drives(&known, &mut |now| _ = reporter.send(Answer::Drives(now)));
             }
         })?;
+        let (devices, device_jobs) = mpsc::channel::<()>();
+        let reporter = post.clone();
+        thread("devices", move || watch_devices(&device_jobs, &reporter))?;
         let (places, place_jobs) = mpsc::channel::<Look>();
         let painter = post.clone();
         thread("places", move || self::pictures(&place_jobs, &painter))?;
         thread("pictures", move || self::pictures(&picture_jobs, &post))?;
         let looks = pictures;
         let measuring = RefCell::default();
-        Ok((Self { lists, drives, places, notes, looks, post: own, measuring, current }, results))
+        Ok((
+            Self { lists, drives, devices, places, notes, looks, post: own, measuring, current },
+            results,
+        ))
     }
 
     /// Reads a location. Any earlier request that is not finished is dropped.
@@ -231,6 +239,7 @@ impl Worker {
 
     pub fn drives(&self) {
         let _ = self.drives.send(());
+        let _ = self.devices.send(());
     }
 
     pub fn known(&self) {
@@ -285,6 +294,35 @@ impl Worker {
         let source = source.to_owned();
         let to = if key.starts_with("place|") { &self.places } else { &self.looks };
         let _ = to.send(Look::Picture(Picture { key, source, size, preview, kind }));
+    }
+}
+
+/// Looks for phones and cameras when somebody asks. Windows needs some seconds for a new one, so
+/// it looks again a little later.
+fn watch_devices(jobs: &Receiver<()>, post: &Post) {
+    const LATER: [Duration; 3] =
+        [Duration::from_millis(1500), Duration::from_secs(3), Duration::from_secs(6)];
+    let mut known = Vec::new();
+    while jobs.recv().is_ok() {
+        let mut turn = 0;
+        loop {
+            jobs.try_iter().for_each(drop);
+            let now = shellspace::devices();
+            if now != known {
+                known.clone_from(&now);
+                if !post.send(Answer::Devices(now)) {
+                    return;
+                }
+            }
+            let Some(pause) = LATER.get(turn) else { break };
+            turn += 1;
+            match jobs.recv_timeout(*pause) {
+                // Something else has changed: from the start.
+                Ok(()) => turn = 0,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
     }
 }
 

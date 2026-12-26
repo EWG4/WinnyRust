@@ -66,6 +66,7 @@ use crate::{
     ops::{self, Clip, Operation, Undo},
     places::{self, Drive, Location, Place},
     shellmenu,
+    shellspace::Device,
     state::{self, Mode, Saved},
     tab::Tab,
     transfer::Progress,
@@ -115,6 +116,8 @@ pub enum Id {
     Place(usize),
     Usual(usize),
     Drive(usize),
+    /// A phone or a camera.
+    Device(usize),
     Column(Column),
     /// The left edge of a column title, for a new width.
     Edge(Column),
@@ -209,6 +212,8 @@ pub struct Files {
     pub usual: Vec<Place>,
     pinned: RefCell<Vec<PathBuf>>,
     pub drives: RefCell<Vec<Drive>>,
+    /// Phones and cameras.
+    pub devices: RefCell<Vec<Device>>,
     icons: RefCell<HashMap<String, Option<Icon>>>,
     /// File type names by extension.
     kinds: RefCell<HashMap<String, String>>,
@@ -240,9 +245,9 @@ pub struct Files {
     /// How often another location was opened, and the count at the first press of a double click.
     steps: Cell<usize>,
     pressed_at: Cell<usize>,
-    /// When a double click opened something. Those who press more often than twice do not want to
+    /// When and where a click opened something. Those who press more often than twice do not want to
     /// open whatever comes below the pointer.
-    entered: Cell<Option<Instant>>,
+    entered: Cell<Option<(Instant, Position)>>,
     /// A tab that has left the window and hangs on the pointer.
     pub torn: RefCell<Option<rs_ui::ghost::Ghost>>,
     pub drop_target: RefCell<Option<PathBuf>>,
@@ -352,6 +357,7 @@ impl Files {
             usual: places::usual_folders(),
             pinned: RefCell::new(saved.pinned.clone()),
             drives: RefCell::default(),
+            devices: RefCell::default(),
             icons: RefCell::default(),
             kinds: RefCell::default(),
             worker: OnceCell::new(),
@@ -453,6 +459,8 @@ impl Files {
         rows.push(Side::Place(Location::Computer, "This PC".into()));
         let drives = self.drives.borrow();
         rows.extend(drives.iter().map(|drive| folder(&drive.path, drive.name.clone())));
+        let devices = self.devices.borrow();
+        rows.extend(devices.iter().map(|it| Side::Place(it.location(), it.title.clone())));
         rows.push(Side::Line);
         for (name, title) in [
             (redirect::NETWORK, "Network"),
@@ -697,6 +705,7 @@ impl Files {
                     }
                 }
                 Answer::Drives(drives) => _ = self.drives.replace(drives),
+                Answer::Devices(devices) => _ = self.devices.replace(devices),
                 Answer::Facts(facts) => _ = self.facts.replace(Some(facts)),
                 Answer::Total(total) => _ = self.total.replace(Some(total)),
                 Answer::Known(known) => _ = self.known.replace(known),
@@ -1482,6 +1491,25 @@ impl Files {
 
     // Mouse.
 
+    /// Fixed places open with one click. Drives, phones, and files and folders that were opened
+    /// lately need two, as in a list of files.
+    fn is_button(&self, id: Id) -> bool {
+        let is_fixed = |location: &Location| match location {
+            Location::Folder(path) => {
+                self.usual.iter().any(|place| place.path == *path)
+                    || self.pinned.borrow().contains(path)
+            }
+            place => !self.devices.borrow().iter().any(|device| device.location() == *place),
+        };
+        match id {
+            Id::Place(index) => {
+                self.sidebar().get(index).and_then(Side::location).is_some_and(is_fixed)
+            }
+            Id::Usual(index) => self.quick().get(index).is_some_and(|(_, stays)| *stays),
+            _ => false,
+        }
+    }
+
     /// Goes to a place in the sidebar or on the home page, or opens a file there.
     fn enter(&self, id: Id, button: Button) {
         let go = |location: Location| {
@@ -1506,6 +1534,10 @@ impl Files {
             Id::Drive(index) => {
                 let path = self.drives.borrow().get(index).map(|drive| drive.path.clone());
                 path.into_iter().for_each(|path| go(Location::Folder(path)));
+            }
+            Id::Device(index) => {
+                let place = self.devices.borrow().get(index).map(Device::location);
+                place.into_iter().for_each(go);
             }
             _ => {}
         }
@@ -1556,10 +1588,13 @@ impl Files {
                 });
                 folder.into_iter().for_each(|path| self.new_tab(Location::Folder(path)));
             }
-            // The left button opens these with a double click, see `press`.
-            Id::Place(_) | Id::Usual(_) | Id::Known(_) | Id::Drive(_) => {
+            // The left button opens some of these with a double click, see `press`.
+            Id::Place(_) | Id::Usual(_) | Id::Known(_) | Id::Drive(_) | Id::Device(_) => {
                 if button == Button::Middle {
                     self.enter(id, button);
+                } else if button == Button::Left && self.is_button(id) {
+                    self.enter(id, button);
+                    self.entered.set(Some((Instant::now(), at)));
                 }
             }
             Id::Crumb(index) => {
@@ -1696,7 +1731,10 @@ impl Files {
         let layout = self.window_layout();
         // SAFETY: no arguments.
         let limit = Duration::from_millis(unsafe { GetDoubleClickTime() }.into());
-        let hasty = self.entered.get().is_some_and(|entered| entered.elapsed() < limit);
+        let hasty = self.entered.get().is_some_and(|(when, place)| {
+            let near = (at.0 - place.0).abs() < 6.0 && (at.1 - place.1).abs() < 6.0;
+            near && when.elapsed() < limit
+        });
         // Both presses have to be in the same place, and not be left over from the one before.
         let twice = count == 2 && self.pressed_at.get() == self.steps.get();
         if count == 1 {
@@ -1706,13 +1744,15 @@ impl Files {
             self.marked.set(None);
         }
         match id {
-            Some(id @ (Id::Place(_) | Id::Usual(_) | Id::Known(_) | Id::Drive(_)))
-                if button == Button::Left =>
-            {
+            Some(
+                id @ (Id::Place(_) | Id::Usual(_) | Id::Known(_) | Id::Drive(_) | Id::Device(_)),
+            ) if button == Button::Left => {
                 self.focus.set(Focus::List);
-                if twice {
+                if self.is_button(id) {
+                    // One click is enough, see `click`.
+                } else if twice {
                     self.enter(id, button);
-                    self.entered.set(Some(Instant::now()));
+                    self.entered.set(Some((Instant::now(), at)));
                 } else {
                     self.marked.set(Some(id));
                 }
@@ -1746,7 +1786,7 @@ impl Files {
                     if twice && !ctrl && !shift {
                         self.pressed.set(None);
                         self.open_selection();
-                        self.entered.set(Some(Instant::now()));
+                        self.entered.set(Some((Instant::now(), at)));
                     } else {
                         self.pressed.set(Some((index, at)));
                     }
@@ -2558,11 +2598,25 @@ mod tests {
         assert!(files.is_favorite(&a.path));
         files.click(Id::HomeList(HomeList::Favorites), Button::Left, (0.0, 0.0));
         assert_eq!(files.home_rows(), vec![a]);
+        // The usual folders and This PC are buttons, drives and what was opened lately are not.
+        files.drives.replace(places::drives(&[], &mut |_| {}));
+        for (index, side) in files.sidebar().iter().enumerate() {
+            let Side::Place(location, name) = side else { continue };
+            let two = *location == known || location.folder().is_some_and(|p| p.parent().is_none());
+            assert_eq!(files.is_button(Id::Place(index)), !two, "{name}");
+        }
+        assert!(files.is_button(Id::Usual(0)) && !files.is_button(Id::Drive(0)));
+        files.click(Id::Place(0), Button::Left, (0.0, 0.0));
+        assert_eq!(files.with_tab(|tab| tab.location.clone()), Location::Home);
         // Pinned folders are not shown twice.
         files.pinned.borrow_mut().push(music.path.clone());
         assert!(files.often().iter().all(|entry| entry.path != music.path));
-        // Once only marks it.
-        let press = |count| files.press(Some(Id::Place(first)), Button::Left, (0.0, 0.0), count);
+        assert!(files.is_button(Id::Place(first)));
+        files.pinned.borrow_mut().clear();
+        // Once only marks it. Above it is the file.
+        let first = first + 1;
+        // Somewhere else than the click just now, which does not matter then.
+        let press = |count| files.press(Some(Id::Place(first)), Button::Left, (9.0, 90.0), count);
         press(1);
         files.click(Id::Place(first), Button::Left, (0.0, 0.0));
         assert_ne!(files.with_tab(|tab| tab.location.clone()), known);
@@ -2589,7 +2643,7 @@ mod tests {
         assert_eq!(place(), music);
         settle(&files, &window, 2);
         // Still from the same burst.
-        files.entered.set(Some(Instant::now()));
+        files.entered.set(Some((Instant::now(), (300.0, 200.0))));
         press(1);
         press(2);
         assert_eq!(place(), music);
