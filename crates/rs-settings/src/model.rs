@@ -396,6 +396,8 @@ pub enum Page {
     OptionalUpdates,
     Delivery,
     Insider,
+    /// This program itself.
+    WinnyRust,
 }
 
 pub struct About {
@@ -425,7 +427,7 @@ const fn about(
 }
 
 #[rustfmt::skip]
-pub const PAGES: [About; 114] = [
+pub const PAGES: [About; 115] = [
     about(Page::System, "System", '\u{E770}', None, "home"),
     about(Page::Display, "Display", '\u{E7F4}', Some(Page::System), "screen resolution scale monitor hdr brightness easeofaccess-display-brightness"),
     about(Page::NightLight, "Night light", '\u{F08C}', Some(Page::Display), "nightlight blue light warm"),
@@ -540,6 +542,7 @@ pub const PAGES: [About; 114] = [
     about(Page::OptionalUpdates, "Optional updates", '\u{E896}', Some(Page::Update), "windowsupdate-optionalupdates driver"),
     about(Page::Delivery, "Delivery Optimization", '\u{E839}', Some(Page::Update), "delivery-optimization bandwidth"),
     about(Page::Insider, "Windows Insider Program", '\u{F1AD}', Some(Page::Update), "windowsinsider preview"),
+    about(Page::WinnyRust, "WinnyRust", '\u{E777}', None, "winnyrust rs-shell check for updates version github"),
 ];
 
 impl Page {
@@ -600,6 +603,7 @@ mod tests {
             ("ms-settings:appsfeatures", Page::Installed),
             ("ms-settings:windowsupdate?action", Page::Update),
             ("ms-settings:windowsupdate-something", Page::Update),
+            ("ms-settings:winnyrust", Page::WinnyRust),
             ("ms-settings:privacy-contacts", Page::Privacy),
             ("ms-settings:apps-volume", Page::Mixer),
             ("sound", Page::Sound),
@@ -620,6 +624,6 @@ mod tests {
             let path = about.page.path();
             assert!(path.len() <= 4 && path[0].about().parent.is_none(), "{}", about.title);
         }
-        assert_eq!(Page::top().count(), 11);
+        assert_eq!(Page::top().count(), 12);
     }
 }

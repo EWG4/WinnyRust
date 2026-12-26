@@ -45,7 +45,7 @@ fn tool_glyph(launch: &str) -> Option<char> {
         "personalization" => '\u{E771}',
         "appsfeatures" | "appwiz" => '\u{E74C}',
         "taskbar" => '\u{E90E}',
-        "windowsupdate" => '\u{E895}',
+        "windowsupdate" | "winnyrust" => '\u{E895}',
         "dateandtime" | "timedate" => '\u{E823}',
         "powersleep" | "powercfg" => '\u{E945}',
         "mousetouchpad" | "main" => '\u{E962}',

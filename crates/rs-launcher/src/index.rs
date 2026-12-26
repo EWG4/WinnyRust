@@ -75,7 +75,7 @@ impl Entry {
 }
 
 /// Name and what to start. The words after `|` can be searched for, but are not shown.
-const TOOLS: [(&str, &str); 37] = [
+const TOOLS: [(&str, &str); 38] = [
     ("Windows Task Manager|taskmgr", "taskmgr.exe"),
     ("Control Panel|settings", "control.exe"),
     ("Network Connections|adapter wifi ethernet ncpa", "ncpa.cpl"),
@@ -110,6 +110,7 @@ const TOOLS: [(&str, &str); 37] = [
     ("About this PC|settings system specs memory processor", "ms-settings:about"),
     ("Storage|settings drives disk space free", "ms-settings:storagesense"),
     ("Windows Update|settings updates", "ms-settings:windowsupdate"),
+    ("Check for WinnyRust updates|rs-shell version", "ms-settings:winnyrust"),
     ("Command Prompt|cmd console terminal", "cmd.exe"),
     ("Resource Monitor|resmon", "resmon.exe"),
     ("Snipping|screenshot capture", "ms-screenclip:"),

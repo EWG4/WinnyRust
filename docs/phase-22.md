@@ -7,3 +7,5 @@
 - **Nobody waits for a drive.** The window looked for changes in a folder before it was shown, and all drives and
   folders were read by one thread. Now every drive is asked by a thread of its own, and the window comes first. In the
   VM, with a folder on a computer that does not answer: no window within 26 seconds before, 1.7 seconds now.
+- **Updates.** Settings has a page for WinnyRust itself, with "Check for updates" and "Install now". It looks for a new
+  version 30 seconds after the start and then every two hours, instead of after three minutes and twice a day.

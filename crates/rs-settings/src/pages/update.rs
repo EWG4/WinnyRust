@@ -114,22 +114,23 @@ fn waiting() -> Option<String> {
     std::fs::read_to_string(folder.join(r"update\ready\version.txt")).ok()
 }
 
-/// The updates of rs-shell itself, which `rs-shell-boot.exe` does.
-fn own_rows() -> Vec<Row> {
+/// The updates of this program itself, which `rs-shell-boot.exe` does.
+pub fn own_rows() -> Vec<Row> {
     let version = env!("CARGO_PKG_VERSION");
-    let newer = waiting();
-    let row = Row::new('\u{E895}', format!("rs-shell {version}")).group("rs-shell");
-    let row = match newer {
-        Some(new) => row.about(format!("Version {} is ready", new.trim())).confirm(
-            "Restart rs-shell",
-            "Restart rs-shell now?",
-            "The taskbar and the desktop go away for a moment. Open programs stay.",
-            || {
-                sys::spawn_boot("--restart")?;
-                Ok(After::Stay)
-            },
-        ),
-        None => row.about("Newer versions come from GitHub").button("Check now", || {
+    let row = Row::new('\u{E895}', "Check for updates").group("WinnyRust");
+    let row = match waiting() {
+        Some(new) => {
+            row.about(format!("Version {} is ready. You have {version}", new.trim())).confirm(
+                "Install now",
+                "Install the new version now?",
+                "The taskbar and the desktop go away for a moment. Open programs stay.",
+                || {
+                    sys::spawn_boot("--restart")?;
+                    Ok(After::Stay)
+                },
+            )
+        }
+        None => row.about(format!("You have version {version}")).button("Check now", || {
             let answer = sys::ask_boot("--update")?;
             Ok(if waiting().is_some() { After::Reload } else { After::Tell(answer) })
         }),
@@ -137,9 +138,12 @@ fn own_rows() -> Vec<Row> {
     let automatic = Config::load().unwrap_or_default().updates.automatic;
     vec![
         row,
-        Row::new('\u{E777}', "Update rs-shell by itself")
-            .about("Looks twice a day. A new version is used after the next start")
+        Row::new('\u{E777}', "Get updates by itself")
+            .about("Looks after the start and every two hours. A new version is used after the next start")
             .switch(automatic, |on| sys::set_own("updates", "automatic", on)),
+        Row::new('\u{E946}', "What is new")
+            .about("All versions on GitHub")
+            .open("https://github.com/EWG4/WinnyRust/releases", ""),
     ]
 }
 
@@ -174,7 +178,9 @@ pub fn rows() -> Vec<Row> {
             .filter(|(_, driver)| !driver)
             .map(|(title, _)| Row::new('\u{E896}', title)),
     );
-    rows.extend(own_rows());
+    rows.push(
+        Row::new('\u{E777}', "WinnyRust").about("Updates of this program").go(Page::WinnyRust),
+    );
     rows.push(
         Flag::machine(SETTINGS, "IsContinuousInnovationOptedIn").row(
             Row::new('\u{E945}', "Get the latest updates at once")

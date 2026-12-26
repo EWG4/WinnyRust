@@ -158,6 +158,7 @@ pub fn build(place: &Place) -> Sheet {
         Page::SearchPrivacy => privacy::search_rows().into(),
         Page::Permission => privacy::permission(item),
         Page::Update => update::rows().into(),
+        Page::WinnyRust => update::own_rows().into(),
         Page::UpdateHistory => update::history_rows().into(),
         Page::UpdateOptions => update::option_rows().into(),
         Page::OptionalUpdates => update::optional_rows().into(),

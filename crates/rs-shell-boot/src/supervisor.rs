@@ -52,10 +52,10 @@ const WM_APP_EXPLORER_EXITED: u32 = WM_APP + 3;
 
 const PING_TIMER: usize = 1;
 const UPDATE_TIMER: usize = 4;
-/// After the start, when the computer has calmed down, in milliseconds.
-const FIRST_LOOK: u32 = 3 * 60 * 1000;
-/// Then twice a day.
-const LOOK_INTERVAL: u32 = 12 * 60 * 60 * 1000;
+/// Soon after the start, but not in the middle of it, in milliseconds.
+const FIRST_LOOK: u32 = 30 * 1000;
+/// Then every two hours. It is one small question to GitHub.
+const LOOK_INTERVAL: u32 = 2 * 60 * 60 * 1000;
 const EXPLORER_TIMER: usize = 3;
 /// Windows starts explorer.exe again when it crashes. It gets this long, in milliseconds.
 const EXPLORER_GRACE: u32 = 5000;
