@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 
 use anyhow::Result;
+use rs_ipc::config::Config;
 use windows::{
     Win32::System::{
         Com::{CLSCTX_ALL, CoCreateInstance},
@@ -107,6 +108,41 @@ fn pause_row() -> Row {
     })
 }
 
+/// The version of rs-shell that the next start will use.
+fn waiting() -> Option<String> {
+    let folder = rs_ipc::paths::data_dir().ok()?;
+    std::fs::read_to_string(folder.join(r"update\ready\version.txt")).ok()
+}
+
+/// The updates of rs-shell itself, which `rs-shell-boot.exe` does.
+fn own_rows() -> Vec<Row> {
+    let version = env!("CARGO_PKG_VERSION");
+    let newer = waiting();
+    let row = Row::new('\u{E895}', format!("rs-shell {version}")).group("rs-shell");
+    let row = match newer {
+        Some(new) => row.about(format!("Version {} is ready", new.trim())).confirm(
+            "Restart rs-shell",
+            "Restart rs-shell now?",
+            "The taskbar and the desktop go away for a moment. Open programs stay.",
+            || {
+                sys::spawn_boot("--restart")?;
+                Ok(After::Stay)
+            },
+        ),
+        None => row.about("Newer versions come from GitHub").button("Check now", || {
+            let answer = sys::ask_boot("--update")?;
+            Ok(if waiting().is_some() { After::Reload } else { After::Tell(answer) })
+        }),
+    };
+    let automatic = Config::load().unwrap_or_default().updates.automatic;
+    vec![
+        row,
+        Row::new('\u{E777}', "Update rs-shell by itself")
+            .about("Looks twice a day. A new version is used after the next start")
+            .switch(automatic, |on| sys::set_own("updates", "automatic", on)),
+    ]
+}
+
 pub fn rows() -> Vec<Row> {
     let waiting = sys::keys(HKEY_LOCAL_MACHINE, RESTART, KEY_WOW64_64KEY)
         .iter()
@@ -138,6 +174,7 @@ pub fn rows() -> Vec<Row> {
             .filter(|(_, driver)| !driver)
             .map(|(title, _)| Row::new('\u{E896}', title)),
     );
+    rows.extend(own_rows());
     rows.push(
         Flag::machine(SETTINGS, "IsContinuousInnovationOptedIn").row(
             Row::new('\u{E945}', "Get the latest updates at once")

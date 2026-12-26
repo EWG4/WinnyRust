@@ -85,7 +85,9 @@ to run it anyway (**More info**) is your decision. GitHub builds the ZIP file fr
 SHA-256 is on the [release page](https://github.com/EWG4/WinnyRust/releases/latest). You can also
 [build it yourself](#build).
 
-**Update:** the same three steps.
+**Update:** by itself. Twice a day rs-shell asks GitHub for a newer version, checks its SHA-256, and uses it after
+the next start. It sends nothing about you. Settings > Windows Update has a button to do it now and a switch to
+turn it off. Version 0.1.0 cannot do this yet; there, repeat the three steps once.
 
 ### Make it your shell
 

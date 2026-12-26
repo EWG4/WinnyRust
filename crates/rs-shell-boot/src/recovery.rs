@@ -380,6 +380,11 @@ fn windows_dir() -> std::io::Result<PathBuf> {
     Ok(PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
 }
 
+/// A program in `System32`, never another one of that name.
+pub fn system_file(name: &str) -> std::io::Result<PathBuf> {
+    Ok(windows_dir()?.join("System32").join(name))
+}
+
 /// Shows a message box owned by Windows, so it neither blocks nor outlives us.
 pub fn alert(text: &str) {
     const SECONDS: u32 = 60;

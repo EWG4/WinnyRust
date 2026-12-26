@@ -16,6 +16,13 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           cargo build --release --locked
+      - name: Check
+        run: |
+          # Installed copies compare this with the tag to find out whether they are old.
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "The tag is $env:GITHUB_REF_NAME, but the version is $version" }
+          $help = target/release/rs-shell-boot.exe --help | Out-String
+          if ($help -notmatch 'session supervisor') { throw 'The program does not start' }
       - name: Package
         run: |
           ./scripts/package.ps1

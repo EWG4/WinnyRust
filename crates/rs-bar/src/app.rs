@@ -61,7 +61,7 @@ use crate::{
     emoji::EmojiCard,
     flyouts::{Act, NetworkCard, Overflow, Owner, Sound},
     fullscreen::{self, Foreground},
-    hooks::{self, Hooks},
+    hooks::{self, Changes, Hooks},
     hotkeys::{self, Action as Shortcut, Switch},
     icons::{Answer, AppInfo, Job, Pin, Worker},
     keys,
@@ -130,6 +130,7 @@ const TYPE_TIMER: usize = 15;
 const HIDE_TIMER: usize = 16;
 const SLIDE_TIMER: usize = 17;
 const DEVICE_TIMER: usize = 18;
+const PEEK_TIMER: usize = 19;
 /// Until Windows has decided whether a new device works, in milliseconds.
 const DEVICE_DELAY: u32 = 1500;
 
@@ -160,6 +161,8 @@ const NOTICE_TIME: u32 = 1200;
 const CARD_GAP: f32 = 12.0;
 /// Time to move the pointer from the button to the preview.
 const PREVIEW_LEAVE_DELAY: u32 = 250;
+/// Until the window behind a preview shows up at its real place.
+const PEEK_DELAY: u32 = 400;
 /// Programs can change their keyboard layout without telling anyone.
 const LANGUAGE_INTERVAL: u32 = 500;
 /// Overlays of Windows cover the screen for a few milliseconds while they open. A window has to
@@ -199,6 +202,8 @@ struct App {
     hover: RefCell<Option<Hover>>,
     preview: RefCell<Option<Rc<Preview>>>,
     preview_anchor: Cell<POINT>,
+    /// What `PEEK_TIMER` waits for.
+    peek_at: Cell<Option<HWND>>,
     /// The last window of another program that was in front. The bar itself never is.
     last_window: Cell<HWND>,
     centered: Cell<bool>,
@@ -420,6 +425,7 @@ pub fn run(config: Config, mode: RunMode, pipe: &str) -> anyhow::Result<()> {
         hover: RefCell::default(),
         preview: RefCell::default(),
         preview_anchor: Cell::default(),
+        peek_at: Cell::default(),
         last_window: Cell::default(),
         centered: Cell::new(false),
         audio: audio.map(Rc::new),
@@ -616,6 +622,13 @@ impl App {
                     stop_timer(hwnd, TOOLTIP_TIMER);
                     self.show_tooltip(hwnd);
                 }
+                PEEK_TIMER => {
+                    stop_timer(hwnd, PEEK_TIMER);
+                    let preview = self.preview.borrow().clone();
+                    if let Some(preview) = preview {
+                        preview.peek(self.peek_at.get());
+                    }
+                }
                 PREVIEW_TIMER => {
                     stop_timer(hwnd, PREVIEW_TIMER);
                     self.leave_preview();
@@ -697,6 +710,11 @@ impl App {
 
     fn on_changes(&self, hwnd: HWND) {
         let changes = hooks::take_changes();
+        let only_moved = Changes { location: true, ..Changes::default() };
+        if changes == only_moved && hooks::is_dragging() {
+            // Comes with every step of the pointer. The end of it is reported as well.
+            return;
+        }
         if changes.foreground {
             self.follow_foreground();
         }
@@ -1650,7 +1668,21 @@ impl App {
                     actions::bring_to_front(window);
                     Ok(())
                 }
-                Action::Close(window) => actions::close(window),
+                Action::Close(window) => {
+                    preview.peek(None);
+                    actions::close(window)
+                }
+                Action::Peek(window) => {
+                    self.peek_at.set(window);
+                    // From one card to the next it switches at once.
+                    if window.is_none() || preview.is_peeking() {
+                        stop_timer(hwnd, PEEK_TIMER);
+                        preview.peek(window);
+                    } else {
+                        set_timer(hwnd, PEEK_TIMER, PEEK_DELAY);
+                    }
+                    Ok(())
+                }
                 Action::Press(.., dismisses) => {
                     if dismisses {
                         self.close_preview();

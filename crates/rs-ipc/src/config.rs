@@ -28,6 +28,20 @@ pub struct Config {
     pub desktop: DesktopConfig,
     pub notifications: NotificationConfig,
     pub screen: ScreenConfig,
+    pub updates: UpdateConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateConfig {
+    /// New versions of rs-shell are fetched from GitHub and used after the next start.
+    pub automatic: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { automatic: true }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]

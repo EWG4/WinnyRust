@@ -32,6 +32,7 @@ use windows::Win32::{
 use crate::{
     marks::{self, Button as Extra},
     monitors::Monitor,
+    peek::Peek,
 };
 
 /// In points.
@@ -56,12 +57,20 @@ pub enum Action {
     Activate(HWND),
     Close(HWND),
     Menu(HWND),
+    /// The pointer is on the card of this window, or on none.
+    Peek(Option<HWND>),
     /// A button of the program, and whether that closes the preview.
     Press(HWND, u32, bool),
 }
 
 /// A live picture of another window. Gone when dropped.
 pub struct Thumbnail(isize);
+
+impl Thumbnail {
+    pub fn id(&self) -> isize {
+        self.0
+    }
+}
 
 impl Drop for Thumbnail {
     fn drop(&mut self) {
@@ -141,6 +150,7 @@ struct Cards {
 pub struct Preview {
     // Released before the window they draw into.
     _thumbnails: Vec<Thumbnail>,
+    peek: RefCell<Option<Peek>>,
     window: ViewWindow<Cards>,
     /// Identifies the button this belongs to.
     pub key: String,
@@ -189,7 +199,7 @@ impl Preview {
             .collect();
         window.animate_in(bar == Edge::Top);
         window.show();
-        Ok(Self { _thumbnails: thumbnails, window, key, rect: place })
+        Ok(Self { _thumbnails: thumbnails, peek: RefCell::default(), window, key, rect: place })
     }
 
     pub fn shows(&self, windows: &[PreviewWindow]) -> bool {
@@ -200,6 +210,20 @@ impl Preview {
         let mut cursor = POINT::default();
         // SAFETY: both pointers are valid for the calls.
         unsafe { GetCursorPos(&mut cursor).is_ok() && PtInRect(&self.rect, cursor).as_bool() }
+    }
+
+    /// Shows this window at its real place, or none.
+    pub fn peek(&self, source: Option<HWND>) {
+        if self.peek.borrow().as_ref().map(|peek| peek.source) == source {
+            return;
+        }
+        // The old one goes after the new one is up, so nothing flashes in between.
+        let new = source.and_then(|source| Peek::show(source, self.window.hwnd()));
+        drop(self.peek.replace(new));
+    }
+
+    pub fn is_peeking(&self) -> bool {
+        self.peek.borrow().is_some()
     }
 
     /// The pictures go at once, the card fades.
@@ -214,12 +238,20 @@ impl Preview {
     }
 }
 
-pub fn thumbnail(popup: HWND, source: HWND, area: RECT) -> Option<Thumbnail> {
+/// A picture that is not visible yet, and the size of what it shows.
+pub fn register(popup: HWND, source: HWND) -> Option<(Thumbnail, SIZE)> {
     // SAFETY: `popup` is our live top-level window; the source may be stale and then fails.
-    // `properties` outlives the call.
     unsafe {
         let thumbnail = Thumbnail(DwmRegisterThumbnail(popup, source).ok()?);
         let size = DwmQueryThumbnailSourceSize(thumbnail.0).ok()?;
+        Some((thumbnail, size))
+    }
+}
+
+pub fn thumbnail(popup: HWND, source: HWND, area: RECT) -> Option<Thumbnail> {
+    let (thumbnail, size) = register(popup, source)?;
+    // SAFETY: the thumbnail is ours, and `properties` outlives the call.
+    unsafe {
         let properties = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
             rcDestination: fit(size, area),
@@ -290,7 +322,15 @@ impl View for Cards {
     }
 
     fn input(&self, _: HWND, input: Input<Id>) {
-        let Input::Click { id: (index, part), button, .. } = input else { return };
+        let (index, part, button) = match input {
+            Input::Click { id: (index, part), button, .. } => (index, part, button),
+            Input::Hover(id) => {
+                let window = id.map(|(index, _)| self.cards[index].window.hwnd);
+                self.actions.borrow_mut().push(Action::Peek(window));
+                return self.notify();
+            }
+            _ => return,
+        };
         let target = self.cards[index].window.hwnd;
         self.actions.borrow_mut().push(match (button, part) {
             (Button::Left, Part::Button(id)) => {

@@ -28,12 +28,12 @@ use windows::Win32::{
             GetWindowRect, HTTRANSPARENT, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, MSGFLT_ALLOW,
             PostMessageW, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SWP_SHOWWINDOW, SetTimer, SetWindowPos, WHEEL_DELTA, WINDOW_EX_STYLE, WINDOW_STYLE,
-            WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETOBJECT,
-            WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-            WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCHITTEST,
-            WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-            WM_XBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-            WS_POPUP,
+            WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+            WM_EXITSIZEMOVE, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+            WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+            WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
+            WM_SIZE, WM_TIMER, WM_XBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP,
         },
     },
 };
@@ -138,6 +138,8 @@ struct Host<V: View> {
     /// When the last frame was, while something moves.
     clock: Cell<Option<Instant>>,
     opening: Cell<Opening>,
+    /// Somebody drags the window or one of its edges.
+    dragged: Cell<bool>,
     takes_focus: bool,
     pointer: Cell<Option<Position>>,
     hovered: RefCell<Option<V::Id>>,
@@ -294,6 +296,7 @@ impl<V: View> ViewWindow<V> {
             motion: RefCell::default(),
             clock: Cell::new(None),
             opening: Cell::new(Opening::DONE),
+            dragged: Cell::new(false),
             takes_focus: !options.ex_style.contains(WS_EX_NOACTIVATE),
             pointer: Cell::new(None),
             hovered: RefCell::default(),
@@ -518,7 +521,11 @@ impl<V: View> Host<V> {
 
     /// Computes the glass if the window is new, or has moved or changed its size.
     fn update_glass(&self, hwnd: HWND, place: RECT, margin: i32) {
-        if self.glass.borrow().as_ref().is_some_and(|glass| glass.place == place) {
+        let size = |of: RECT| (of.right - of.left, of.bottom - of.top);
+        let still_good = |glass: &Material| {
+            glass.place == place || (self.dragged.get() && size(glass.place) == size(place))
+        };
+        if self.glass.borrow().as_ref().is_some_and(still_good) {
             return;
         }
         if matches!(self.edge, Edge::Dock | Edge::Clear) {
@@ -880,8 +887,21 @@ impl<V: View> WindowHandler for Host<V> {
                 request_repaint(hwnd);
                 return None;
             }
-            // The glass shows another part of the wallpaper now.
+            // The glass shows another part of the wallpaper now. While the window is dragged,
+            // Windows moves the finished picture, which costs nothing: to draw it anew for every
+            // step would hold the window back behind the pointer.
             WM_MOVE if self.edge == Edge::Window => {
+                if !self.dragged.get() {
+                    request_repaint(hwnd);
+                }
+                return None;
+            }
+            WM_ENTERSIZEMOVE => {
+                self.dragged.set(true);
+                return None;
+            }
+            WM_EXITSIZEMOVE => {
+                self.dragged.set(false);
                 request_repaint(hwnd);
                 return None;
             }

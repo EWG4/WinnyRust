@@ -169,6 +169,29 @@ pub fn set_own(section: &str, key: &str, value: impl Into<rs_ipc::config::Value>
     Ok(())
 }
 
+fn boot(argument: &str) -> Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?.with_file_name("rs-shell-boot.exe"));
+    command.arg(argument).creation_flags(CREATE_NO_WINDOW.0);
+    Ok(command)
+}
+
+/// Lets the supervisor's program do something and waits for it.
+pub fn ask_boot(argument: &str) -> Result<String> {
+    let output = boot(argument)?.output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let text = text.trim().trim_start_matches("error: ");
+    if !output.status.success() {
+        bail!("{text}");
+    }
+    Ok(text.to_owned())
+}
+
+/// The same without waiting.
+pub fn spawn_boot(argument: &str) -> Result<()> {
+    boot(argument)?.spawn()?;
+    Ok(())
+}
+
 pub fn reload_shell() {
     let Ok(program) = std::env::current_exe() else { return };
     let boot = program.with_file_name("rs-shell-boot.exe");

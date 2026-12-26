@@ -61,9 +61,36 @@ pub fn render(
     backdrop: &Backdrop,
     glass: &Glass,
 ) {
-    if let Some(border) = glass.border {
-        return render_soft(out, width, area, origin, backdrop, glass, border);
+    /// Less than this is done before another thread has started.
+    const WORTH_IT: usize = 1 << 18;
+    let band = |out: &mut [u32], first: usize| match glass.border {
+        Some(border) => render_soft(out, first, width, area, origin, backdrop, glass, border),
+        None => render_liquid(out, first, width, area, origin, backdrop, glass),
+    };
+    let helpers = (out.len() / WORTH_IT)
+        .min(std::thread::available_parallelism().map_or(1, |count| count.get() / 2))
+        .min(8);
+    if helpers < 2 {
+        return band(out, 0);
     }
+    let rows = (out.len() / width).div_ceil(helpers);
+    std::thread::scope(|scope| {
+        for (index, part) in out.chunks_mut(rows * width).enumerate() {
+            scope.spawn(move || band(part, index * rows));
+        }
+    });
+}
+
+/// `out` starts at the row `first`.
+fn render_liquid(
+    out: &mut [u32],
+    first: usize,
+    width: usize,
+    area: RECT,
+    origin: (i32, i32),
+    backdrop: &Backdrop,
+    glass: &Glass,
+) {
     let (w, h) = ((area.right - area.left) as f32, (area.bottom - area.top) as f32);
     let half = (w / 2.0, h / 2.0);
     let center = (area.left as f32 + half.0, area.top as f32 + half.1);
@@ -83,7 +110,7 @@ pub fn render(
         })
     };
 
-    for (row, pixels) in out.chunks_exact_mut(width).enumerate() {
+    for (row, pixels) in (first..).zip(out.chunks_exact_mut(width)) {
         let y = row as f32 + 0.5;
         // A soft reflection of the sky, strongest at the top.
         let sheen = 0.075 * (1.0 - ((y - area.top as f32) / h).clamp(0.0, 1.0)).powi(2);
@@ -122,8 +149,10 @@ pub fn render(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn render_soft(
     out: &mut [u32],
+    first: usize,
     width: usize,
     area: RECT,
     origin: (i32, i32),
@@ -146,7 +175,7 @@ fn render_soft(
     let whole = pack(tint, 1.0);
     // Only near the edge the distance to it matters.
     let near = (radius.max(glass.line) + 2.0).ceil() as i32;
-    for (row, pixels) in out.chunks_exact_mut(width).enumerate() {
+    for (row, pixels) in (first..).zip(out.chunks_exact_mut(width)) {
         let inside = (area.top + near..area.bottom - near).contains(&(row as i32));
         let y = row as f32 + 0.5;
         for (column, pixel) in pixels.iter_mut().enumerate() {
@@ -258,5 +287,28 @@ mod tests {
         // Without bending this place would show the dark side.
         let pixel = out[50 * 200 + 112] & 255;
         assert!(pixel > 150, "{pixel}");
+    }
+
+    /// Large pieces are drawn by several threads. Nobody may see where one of them ends.
+    #[test]
+    fn threads_draw_the_same() {
+        let screen = RECT { left: 0, top: 0, right: 1300, bottom: 900 };
+        let backdrop = Backdrop::test(screen, |x, y| (x as u32 * 7) << 8 ^ y as u32);
+        let area = RECT { left: 20, top: 20, right: 1280, bottom: 880 };
+        for border in [None, Some(Color(0xff40_4040))] {
+            let glass = Glass { border, tint: Color(0xc010_1012), ..GLASS };
+            let (mut whole, mut parts) = (vec![0; 1300 * 900], vec![0; 1300 * 900]);
+            let time = std::time::Instant::now();
+            match border {
+                Some(line) => {
+                    render_soft(&mut whole, 0, 1300, area, (0, 0), &backdrop, &glass, line);
+                }
+                None => render_liquid(&mut whole, 0, 1300, area, (0, 0), &backdrop, &glass),
+            }
+            let one = time.elapsed();
+            render(&mut parts, 1300, area, (0, 0), &backdrop, &glass);
+            println!("one thread {one:?}, several {:?}", time.elapsed() - one);
+            assert!(whole == parts);
+        }
     }
 }

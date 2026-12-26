@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "rs-apps"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "rs-ipc",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "rs-bar"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "rs-ipc",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "rs-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "postcard",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "rs-files"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "postcard",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "rs-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "postcard",
  "serde",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "rs-launcher"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "nucleo-matcher",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "rs-settings"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "rs-files",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "rs-shell-boot"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "rs-ipc",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "rs-system"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tracing",
  "windows",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "rs-tasks"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "postcard",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "rs-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rs-ipc",
  "tracing",

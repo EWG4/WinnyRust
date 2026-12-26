@@ -11,8 +11,9 @@ use windows::Win32::{
             CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
             EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
             EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-            EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GetAncestor,
-            OBJID_WINDOW, PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+            EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GUI_INMOVESIZE,
+            GUITHREADINFO, GetAncestor, GetGUIThreadInfo, OBJID_WINDOW, PostMessageW,
+            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
         },
     },
 };
@@ -34,6 +35,14 @@ thread_local! {
 
 pub fn take_changes() -> Changes {
     PENDING.take()
+}
+
+/// Whether somebody drags the window in front, or one of its edges.
+pub fn is_dragging() -> bool {
+    let mut info =
+        GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: `info` has its size set and is valid for the call. 0 means the thread in front.
+    unsafe { GetGUIThreadInfo(0, &mut info) }.is_ok() && info.flags.contains(GUI_INMOVESIZE)
 }
 
 struct Hook(HWINEVENTHOOK);

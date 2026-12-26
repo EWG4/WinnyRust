@@ -14,6 +14,7 @@ use std::{
 
 use anyhow::{Context, bail};
 use rs_ipc::{
+    config::Config,
     pipe::pipe_name,
     protocol::{
         Component, ComponentState, ComponentStatus, Event, LauncherPage, PROTOCOL_VERSION,
@@ -42,6 +43,7 @@ use crate::{
     child::Child,
     policy::{Decision, RestartPolicy},
     recovery::{self, Running, Shared},
+    setup, update,
 };
 
 const WM_APP_IPC: u32 = WM_APP + 1;
@@ -49,6 +51,11 @@ const WM_APP_CHILD_EXITED: u32 = WM_APP + 2;
 const WM_APP_EXPLORER_EXITED: u32 = WM_APP + 3;
 
 const PING_TIMER: usize = 1;
+const UPDATE_TIMER: usize = 4;
+/// After the start, when the computer has calmed down, in milliseconds.
+const FIRST_LOOK: u32 = 3 * 60 * 1000;
+/// Then twice a day.
+const LOOK_INTERVAL: u32 = 12 * 60 * 60 * 1000;
 const EXPLORER_TIMER: usize = 3;
 /// Windows starts explorer.exe again when it crashes. It gets this long, in milliseconds.
 const EXPLORER_GRACE: u32 = 5000;
@@ -203,6 +210,10 @@ pub fn run(mode: RunMode, autorun: bool) -> anyhow::Result<()> {
     }
     // SAFETY: `hwnd` is our live window and no callback is passed.
     unsafe { SetTimer(Some(hwnd), PING_TIMER, PING_INTERVAL.as_millis() as u32, None) };
+    if setup::is_installed() {
+        // SAFETY: as above.
+        unsafe { SetTimer(Some(hwnd), UPDATE_TIMER, FIRST_LOOK, None) };
+    }
 
     run_message_loop().context("the message loop failed")?;
     Ok(())
@@ -252,6 +263,13 @@ impl WindowHandler for Supervisor {
             WM_APP_IPC => self.drain_inbox(hwnd),
             WM_APP_CHILD_EXITED => self.child_exited(hwnd, w.0 as u32),
             WM_TIMER if w.0 == PING_TIMER => self.ping(),
+            WM_TIMER if w.0 == UPDATE_TIMER => {
+                // SAFETY: `hwnd` is our live window and no callback is passed.
+                unsafe { SetTimer(Some(hwnd), UPDATE_TIMER, LOOK_INTERVAL, None) };
+                if Config::load().is_ok_and(|config| config.updates.automatic) {
+                    update::look();
+                }
+            }
             WM_APP_EXPLORER_EXITED => {
                 tracing::warn!("explorer.exe has ended");
                 // SAFETY: `hwnd` is our live window and no callback is passed.

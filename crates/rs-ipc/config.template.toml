@@ -74,3 +74,6 @@
 #: filter = "none"               # grayscale, inverted, negative, deuteranopia, protanopia, tritanopia
 #: tint = "#FFE8C0"
 #: tint_strength = 20
+
+[updates]                        # of rs-shell itself, if it was installed
+#: automatic = true

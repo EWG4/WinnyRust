@@ -14,6 +14,7 @@ mod recovery;
 mod registry;
 mod setup;
 mod supervisor;
+mod update;
 
 use std::{process::ExitCode, time::Duration};
 
@@ -37,6 +38,8 @@ rs-shell-boot: rs-shell session supervisor
   --install            Copy rs-shell to %LOCALAPPDATA%\\Programs and add it to Start and to
                        Settings > Apps. explorer.exe stays the shell. Same as install.exe.
   --uninstall          Undo that, and make explorer.exe the shell again.
+  --update             Fetch a newer version if there is one. The next start uses it.
+  --restart            Start the running rs-shell again. Open programs stay.
   --install-hkcu       Make rs-shell the shell of this user at the next sign-in. Only in a
                        virtual machine, unless --not-a-vm is added.
   --list-autorun       Show the startup programs, without starting them.
@@ -65,6 +68,8 @@ fn main() -> ExitCode {
             setup_command(|| Ok(format!("installed in {}", setup::install()?.display())))
         }
         ["--uninstall"] => setup_command(setup::uninstall),
+        ["--update"] => setup_command(update::update),
+        ["--restart"] => setup_command(update::restart),
         ["--list-autorun"] => {
             console::print(&autorun::describe());
             Ok(())
@@ -119,6 +124,14 @@ fn run(mode: RunMode, autorun: bool) -> anyhow::Result<()> {
     start_logging(&config);
     if let Some(error) = problem {
         tracing::warn!(%error, "using the default configuration");
+    }
+    let argument: &[&str] = match (mode, autorun) {
+        (RunMode::DryRun, _) => &["--dry-run"],
+        (RunMode::Shell, true) => &[],
+        (RunMode::Shell, false) => &["--skip-autorun"],
+    };
+    if update::apply(argument) {
+        return Ok(());
     }
     supervisor::run(mode, autorun)
 }

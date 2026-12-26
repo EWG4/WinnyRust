@@ -88,14 +88,32 @@ pub fn with_messages() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether every program is there.
+pub fn check_package(folder: &Path) -> anyhow::Result<()> {
+    if let Some(file) = FILES.iter().find(|file| !folder.join(file).is_file()) {
+        bail!("{file} is missing. Extract the whole ZIP file first, then open install.exe there.");
+    }
+    Ok(())
+}
+
+/// The installed supervisor.
+pub fn program() -> anyhow::Result<PathBuf> {
+    Ok(place()?.join(BOOT))
+}
+
+/// Whether this is the installed copy.
+pub fn is_installed() -> bool {
+    let own = std::env::current_exe().ok();
+    let folder = own.as_deref().and_then(Path::parent);
+    folder.zip(place().ok()).is_some_and(|(folder, place)| same(folder, &place))
+}
+
 /// Copies the files next to this program to their place, over an older version if there is one.
 pub fn install() -> anyhow::Result<PathBuf> {
     let own = std::env::current_exe().context("cannot find my own path")?;
     let source = own.parent().context("cannot find my own folder")?;
     let folder = place()?;
-    if let Some(file) = FILES.iter().find(|file| !source.join(file).is_file()) {
-        bail!("{file} is missing. Extract the whole ZIP file first, then open install.exe there.");
-    }
+    check_package(source)?;
     if same(source, &folder) {
         bail!("this is the installed copy already");
     }
@@ -152,6 +170,7 @@ pub fn uninstall() -> anyhow::Result<String> {
     // Both only if nothing of somebody else is in there.
     let _ = fs::remove_dir(&menu);
     let _ = fs::remove_dir(&folder);
+    crate::update::forget();
     registry::delete_key(ENTRY).context("could not write the registry")?;
     Ok(if folder.exists() {
         format!("rs-shell is removed. Some files are left in {}", folder.display())
@@ -224,15 +243,15 @@ fn unused(file: &Path, kind: &str) -> PathBuf {
 }
 
 /// The program of the supervisor that runs in this session.
-fn running() -> Option<PathBuf> {
+pub fn running() -> Option<PathBuf> {
     [RunMode::Shell, RunMode::DryRun].into_iter().find_map(|mode| {
         let pipe = pipe_name(mode).ok()?;
         let reply = client::request(&pipe, &Request::GetStatus, Duration::from_secs(2)).ok()?;
-        program(reply.server_pid)
+        program_of(reply.server_pid)
     })
 }
 
-fn program(pid: u32) -> Option<PathBuf> {
+fn program_of(pid: u32) -> Option<PathBuf> {
     let mut buffer = [0u16; 1024];
     let mut length = buffer.len() as u32;
     // SAFETY: the opened handle is ours. The buffer is writable and `length` holds its size.
