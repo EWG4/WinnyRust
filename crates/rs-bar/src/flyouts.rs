@@ -65,6 +65,9 @@ pub enum Act {
     /// Another card in place of this one.
     Open(Panel),
     Media(crate::media::Key),
+    OpenSpace(u32),
+    /// Everything that is open now, under this name.
+    SaveSpace(String),
 }
 
 /// Escape and a click elsewhere close every card.

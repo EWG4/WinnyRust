@@ -489,6 +489,10 @@ pub fn icon_rows() -> Vec<Row> {
         icon('\u{E77B}', "Your files", "{59031A47-3F72-44A7-89C5-5595FE6B30EE}", false),
         icon('\u{E968}', "Network", "{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", false),
         icon('\u{E713}', "Control Panel", "{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}", false),
+        Row::new('\u{F168}', "App folders and the shelf")
+            .group("Related")
+            .about("With everything else that WinnyRust adds")
+            .go(Page::WinnyRust),
     ]
 }
 

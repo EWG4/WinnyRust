@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use anyhow::Result;
-use rs_ipc::config::Config;
+use rs_ipc::config::{Config, Movement};
 use windows::{
     Win32::System::{
         Com::{CLSCTX_ALL, CoCreateInstance},
@@ -117,7 +117,7 @@ fn waiting() -> Option<String> {
 /// The updates of this program itself, which `rs-shell-boot.exe` does.
 pub fn own_rows() -> Vec<Row> {
     let version = env!("CARGO_PKG_VERSION");
-    let row = Row::new('\u{E895}', "Check for updates").group("WinnyRust");
+    let row = Row::new('\u{E895}', "Check for updates").group("Version");
     let row = match waiting() {
         Some(new) => {
             row.about(format!("Version {} is ready. You have {version}", new.trim())).confirm(
@@ -135,8 +135,40 @@ pub fn own_rows() -> Vec<Row> {
             Ok(if waiting().is_some() { After::Reload } else { After::Tell(answer) })
         }),
     };
-    let automatic = Config::load().unwrap_or_default().updates.automatic;
+    let config = Config::load().unwrap_or_default();
+    let automatic = config.updates.automatic;
+    let moves = Movement::ALL.iter().position(|(movement, ..)| *movement == config.ui.movement);
     vec![
+        Row::new('\u{E921}', "Minimizing windows")
+            .group("Movement")
+            .about("Flow pours the window into its button, Shrink is like Windows. Also for app folders")
+            .choice(
+                Movement::ALL.iter().map(|(.., name)| (*name).to_owned()).collect(),
+                moves,
+                |index| {
+                    rs_ipc::config::set("ui", "movement", Movement::ALL[index].1)?;
+                    rs_ui::theme::announce();
+                    sys::reload_shell();
+                    Ok(())
+                },
+            ),
+        Row::new('\u{F168}', "App folders")
+            .group("On the desktop")
+            .about("Drop one icon onto another to put both into a folder. No file is moved")
+            .switch(config.desktop.app_folders, |on| sys::set_own("desktop", "app_folders", on)),
+        Row::new('\u{E7B8}', "Shelf")
+            .about("Drag files to the side of the screen to keep them at hand")
+            .switch(config.desktop.shelf, |on| sys::set_own("desktop", "shelf", on)),
+        Row::new('\u{F246}', "Spaces")
+            .group("On the taskbar")
+            .about("Open all programs of a task in their places. The button next to Start, or Win+Y")
+            .switch(config.bar.spaces, |on| sys::set_own("bar", "spaces", on)),
+        Row::new('\u{E90E}', "Taskbar").about("Side, style, height and what it shows").go(Page::Taskbar),
+        Row::new('\u{E771}', "Design and colors")
+            .group("Look")
+            .about("Every single color, transparency and round corners")
+            .go(Page::Look),
+        Row::new('\u{E8FC}', "Start").about("Pinned apps, recent files and folders").go(Page::Start),
         row,
         Row::new('\u{E777}', "Get updates by itself")
             .about("Looks after the start and every two hours. A new version is used after the next start")

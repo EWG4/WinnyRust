@@ -4,8 +4,11 @@
 #![windows_subsystem = "windows"]
 
 mod desktop;
+mod folders;
 mod icons;
 mod layout;
+mod panel;
+mod shelf;
 mod wallpaper;
 
 use std::process::ExitCode;

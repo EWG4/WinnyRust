@@ -456,6 +456,7 @@ pub const PAGES: [About; 115] = [
     about(Page::Features, "Optional features", '\u{E74C}', Some(Page::System), "optionalfeatures windows features"),
     about(Page::Developers, "Advanced", '\u{EC7A}', Some(Page::System), "developers developer mode long paths sudo powershell terminal"),
     about(Page::About, "About", '\u{E946}', Some(Page::System), "device specifications name version edition rename"),
+    about(Page::WinnyRust, "WinnyRust", '\u{E777}', None, "winnyrust rs-shell check for updates version github app folders shelf spaces movement animation minimize flow shrink features"),
     about(Page::Devices, "Bluetooth & devices", '\u{E702}', None, "connecteddevices pair"),
     about(Page::Bluetooth, "Devices", '\u{E702}', Some(Page::Devices), "bluetooth headphones paired connected"),
     about(Page::Printers, "Printers & scanners", '\u{E749}', Some(Page::Devices), "printer scanner default print"),
@@ -542,7 +543,6 @@ pub const PAGES: [About; 115] = [
     about(Page::OptionalUpdates, "Optional updates", '\u{E896}', Some(Page::Update), "windowsupdate-optionalupdates driver"),
     about(Page::Delivery, "Delivery Optimization", '\u{E839}', Some(Page::Update), "delivery-optimization bandwidth"),
     about(Page::Insider, "Windows Insider Program", '\u{F1AD}', Some(Page::Update), "windowsinsider preview"),
-    about(Page::WinnyRust, "WinnyRust", '\u{E777}', None, "winnyrust rs-shell check for updates version github"),
 ];
 
 impl Page {

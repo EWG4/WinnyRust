@@ -9,7 +9,7 @@ use windows::Win32::{
         VIRTUAL_KEY, VK_1, VK_A, VK_B, VK_D, VK_DOWN, VK_E, VK_ESCAPE, VK_F, VK_F4, VK_HOME, VK_I,
         VK_LEFT, VK_M, VK_N, VK_OEM_1, VK_OEM_COMMA, VK_OEM_PERIOD, VK_OEM_PLUS, VK_P, VK_PAUSE,
         VK_Q, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SNAPSHOT, VK_TAB, VK_U, VK_UP, VK_V, VK_W, VK_X,
-        VK_Z,
+        VK_Y, VK_Z,
     },
 };
 
@@ -54,7 +54,7 @@ pub enum Switch {
 /// Only the Windows key.
 const NONE: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(0);
 
-const KEYS: [(HOT_KEY_MODIFIERS, VIRTUAL_KEY, Action); 36] = [
+const KEYS: [(HOT_KEY_MODIFIERS, VIRTUAL_KEY, Action); 37] = [
     (NONE, VK_E, Action::Files),
     (NONE, VK_ESCAPE, Action::Tasks),
     (NONE, VK_R, Action::Run),
@@ -73,6 +73,7 @@ const KEYS: [(HOT_KEY_MODIFIERS, VIRTUAL_KEY, Action); 36] = [
     (NONE, VK_OEM_PERIOD, Action::Panel(Panel::Emoji)),
     (NONE, VK_OEM_1, Action::Panel(Panel::Emoji)),
     (NONE, VK_Z, Action::Panel(Panel::Layouts)),
+    (NONE, VK_Y, Action::Panel(Panel::Spaces)),
     (NONE, VK_X, Action::PowerMenu),
     (NONE, VK_I, Action::Launch("ms-settings:")),
     (NONE, VK_U, Action::Launch("ms-settings:easeofaccess")),

@@ -11,6 +11,7 @@ use rs_ipc::{
     protocol::{LauncherPage, Reservation, RunMode},
 };
 use rs_ui::{
+    dragover::{self, Landing, Registration},
     geometry::{Color, Rect, rect},
     ghost::Ghost,
     glass,
@@ -36,7 +37,6 @@ use windows::Win32::{
 use crate::{
     app::{WM_APP_COMMAND, WM_APP_REBUILD},
     audio::Volume,
-    dragover::{self, Landing, Registration},
     marks::Progress,
     monitors::{self, Monitor},
     reserve::Reserve,
@@ -78,6 +78,8 @@ pub enum Panel {
     Emoji,
     /// Win+Z.
     Layouts,
+    /// Win+Y.
+    Spaces,
 }
 
 /// Something the user asked for. Carried out by the app window. Points are screen positions at
@@ -158,6 +160,7 @@ pub struct Model {
     pub centered: bool,
     pub search: bool,
     pub widgets: bool,
+    pub spaces: bool,
     pub launcher_open: Option<LauncherPage>,
     pub panel: Option<Panel>,
     pub slots: Vec<Slot>,
@@ -205,6 +208,7 @@ enum Id {
     Start,
     Search,
     Widgets,
+    Spaces,
     Slot(String),
     Tray(IconId),
     Overflow,
@@ -450,6 +454,25 @@ impl Bar {
         self.window.view().model.borrow().slots.iter().find(|slot| slot.key == key).cloned()
     }
 
+    pub fn edge(&self) -> Edge {
+        self.edge
+    }
+
+    /// Where the button of a window is on the screen.
+    pub fn place_of(&self, window: HWND) -> Option<RECT> {
+        let strip = self.window.view();
+        let model = strip.model.borrow();
+        let has = |slot: &&Slot| slot.windows.iter().any(|known| known.hwnd == window);
+        let key = &model.slots.iter().find(has)?.key;
+        let places = strip.places.borrow();
+        let is_it = |id: &Id| matches!(id, Id::Slot(slot) if slot == key);
+        let (_, area) = places.iter().find(|(id, _)| is_it(id))?;
+        let hwnd = self.window.hwnd();
+        let from = to_screen(hwnd, (area.x, area.y));
+        let to = to_screen(hwnd, (area.right(), area.bottom()));
+        Some(RECT { left: from.x, top: from.y, right: to.x, bottom: to.y })
+    }
+
     /// The program at a position, from the left.
     pub fn slot_at(&self, index: usize) -> Option<Slot> {
         self.window.view().model.borrow().slots.get(index).cloned()
@@ -511,6 +534,7 @@ impl Strip {
             Id::Start => plain("Start"),
             Id::Search => plain("Search"),
             Id::Widgets => plain("Widgets"),
+            Id::Spaces => plain("Spaces: open everything in its place"),
             Id::Slot(key) => {
                 let slot = model.slots.iter().find(|slot| slot.key == *key)?;
                 // A preview shows the titles itself, and must not close when one changes.
@@ -963,7 +987,8 @@ impl Frame<'_, '_> {
     /// `area` is along the bar, see [`turned`].
     fn draw_apps(&mut self, area: Rect, right_end: f32) {
         let model = self.model;
-        let fixed = 1 + usize::from(model.search) + usize::from(model.widgets);
+        let fixed =
+            1 + usize::from(model.search) + usize::from(model.widgets) + usize::from(model.spaces);
         let count = model.slots.len() + fixed;
         let margin = 6.0;
         let space = (right_end - area.x - 2.0 * margin).max(0.0);
@@ -1034,10 +1059,16 @@ impl Frame<'_, '_> {
             self.p.glyph(area, '\u{E721}', 18.0 + 2.0 * near, theme::text());
         }
         if model.widgets {
-            let area = place(fixed - 1);
+            let area = place(1 + usize::from(model.search));
             self.pill(area, Id::Widgets, false);
             let near = self.p.spring("near widgets", nearness(area), Feel::SNAPPY);
             self.p.glyph(area, '\u{E706}', 18.0 + 2.0 * near, theme::text());
+        }
+        if model.spaces {
+            let area = place(fixed - 1);
+            self.pill(area, Id::Spaces, model.panel == Some(Panel::Spaces));
+            let near = self.p.spring("near spaces", nearness(area), Feel::SNAPPY);
+            self.p.glyph(area, '\u{F246}', 18.0 + 2.0 * near, theme::text());
         }
         let dragged = self.strip.drag.get();
         let mut on_top = None;
@@ -1190,7 +1221,7 @@ impl Landing for Strip {
         }
         match id {
             Some(Id::Slot(_)) => !files.is_empty(),
-            Some(Id::Start | Id::Search | Id::Widgets) | None => {
+            Some(Id::Start | Id::Search | Id::Widgets | Id::Spaces) | None => {
                 at.is_some() && files.iter().any(|file| dragover::is_program(file))
             }
             _ => false,
@@ -1401,6 +1432,7 @@ impl Strip {
             (Id::Start, _) => Command::Launcher(LauncherPage::Start),
             (Id::Search, _) => Command::Launcher(LauncherPage::Search),
             (Id::Widgets, _) => Command::Widgets,
+            (Id::Spaces, _) => Command::Toggle(Panel::Spaces, anchor),
             (Id::Overflow, _) => Command::Toggle(Panel::Overflow, anchor),
             (Id::Clock, _) => Command::Toggle(Panel::Calendar, anchor),
             (Id::Bell, _) => Command::Toggle(Panel::Notices, anchor),
@@ -1474,6 +1506,7 @@ mod tests {
             centered: true,
             search: true,
             widgets: true,
+            spaces: true,
             launcher_open: None,
             panel: Some(Panel::Overflow),
             slots: vec![

@@ -22,6 +22,7 @@ use rs_files::{
 use rs_ipc::config::Config;
 use rs_ui::{
     field::{Field, Reaction, ctrl_down, key_down},
+    flow,
     geometry::{Color, Rect, rect},
     glass::Edge,
     image::{Icon, Image},
@@ -50,25 +51,38 @@ use windows::{
                 SHGetKnownFolderPath,
             },
             WindowsAndMessaging::{
-                GW_HWNDPREV, GetWindow, HWND_BOTTOM, KillTimer, PostMessageW, SPI_SETWORKAREA,
-                SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
-                ShowWindow, WINDOWPOS, WM_APP, WM_CHAR, WM_CLOSE, WM_KEYDOWN, WM_SETTINGCHANGE,
-                WM_TIMER, WM_WINDOWPOSCHANGING, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+                GW_HWNDPREV, GetWindow, HWND_BOTTOM, IsWindowVisible, KillTimer, PostMessageW,
+                SPI_SETWORKAREA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
+                SetWindowPos, ShowWindow, WINDOWPOS, WM_APP, WM_CHAR, WM_CLOSE, WM_KEYDOWN,
+                WM_SETTINGCHANGE, WM_TIMER, WM_WINDOWPOSCHANGING, WS_EX_TOOLWINDOW, WS_POPUP,
+                WindowFromPoint,
             },
         },
     },
     core::{GUID, w},
 };
 
-use crate::layout::{Cells, Saved, Size};
+use crate::{
+    folders::{self, AppFolders, Member},
+    layout::{Cells, Saved, Size},
+    panel::{self, Panel},
+    shelf::ShelfWindow,
+};
 
 /// Of the names. They stand on a picture, so they are bolder than other text.
 const NAME: rs_ui::text::Type = rs_ui::text::Type::text(12.0, 640);
 const WM_APP_ANSWER: u32 = WM_APP + 1;
 const WM_APP_CHANGED: u32 = WM_APP + 2;
 const WM_APP_DONE: u32 = WM_APP + 3;
+/// The picture of the folder has arrived where its window goes.
+const WM_APP_ARRIVED: u32 = WM_APP + 4;
 const TRIM_TIMER: usize = 1;
 const TRIM_DELAY: u32 = 8_000;
+const JOIN_TIMER: usize = 2;
+/// How long an icon has to be held over another one until both go into a folder. Shorter, and
+/// folders would be made by accident while icons are moved around.
+const JOIN_DELAY: u32 = 260;
+const JUST_NOW: Duration = Duration::from_millis(250);
 /// The pictures as they were the last time. Asking Windows for all of them takes seconds.
 const PICTURES: &str = "desktop-icons.bin";
 
@@ -91,8 +105,9 @@ pub struct IconWindow {
     _watches: Vec<Watch>,
 }
 
-struct Icons {
+pub struct Icons {
     hwnd: Cell<HWND>,
+    me: OnceCell<Weak<Icons>>,
     /// The wallpaper.
     below: HWND,
     folders: Vec<PathBuf>,
@@ -131,6 +146,23 @@ struct Icons {
     away: Cell<Option<(usize, Position)>>,
     /// Where something was dropped or made, for the icon that will appear.
     landing: Cell<Option<(Position, Instant)>>,
+    /// Whether icons can be put into each other, as on a phone.
+    app_folders: Cell<bool>,
+    groups: RefCell<AppFolders>,
+    /// What is in each folder and exists.
+    inside: RefCell<HashMap<u32, Vec<Entry>>>,
+    /// The folder that is open.
+    panel: RefCell<Option<ViewWindow<Panel>>>,
+    /// The one that was closed last. A click on its icon closes it and must not open it again.
+    shut: Cell<Option<(u32, Instant)>>,
+    keep_shut: Cell<bool>,
+    /// The icon below the one that is dragged, and whether it would be joined now.
+    partner: Cell<Option<usize>>,
+    joining: Cell<bool>,
+    /// Whether there is one, and whether it goes to the left.
+    shelf_wanted: Cell<Option<bool>>,
+    shelf: RefCell<Option<ShelfWindow>>,
+    drag_began: u32,
 }
 
 type Finished = Result<Option<Undo>, String>;
@@ -188,8 +220,12 @@ fn special() -> Vec<Entry> {
     found
 }
 
-fn key_of(entry: &Entry) -> String {
+pub fn key_of(entry: &Entry) -> String {
     entry.path.display().to_string().to_lowercase()
+}
+
+fn is_folder(entry: &Entry) -> bool {
+    folders::id_of(&entry.path).is_some()
 }
 
 fn is_bin(entry: &Entry) -> bool {
@@ -207,7 +243,7 @@ impl IconWindow {
         theme::apply(&config.ui);
         let folders: Vec<PathBuf> =
             [FOLDERID_Desktop, FOLDERID_PublicDesktop].iter().filter_map(known).collect();
-        let icons = Rc::new(Icons::new(below, folders, Saved::load()));
+        let icons = Rc::new(Icons::new(below, folders, Saved::load(), AppFolders::load()));
         icons.remember(kept::load(PICTURES));
         let screen = screen();
         let options = ViewOptions {
@@ -243,6 +279,12 @@ impl IconWindow {
     pub fn apply(&self, config: &Config) {
         let icons = self.window.view();
         icons.show_extensions.set(config.files.show_extensions);
+        icons.app_folders.set(config.desktop.app_folders);
+        let left = config.bar.edge == rs_ipc::config::Edge::Right;
+        icons.shelf_wanted.set(config.desktop.shelf.then_some(left));
+        if !config.desktop.shelf {
+            icons.put_shelf_away();
+        }
         shell::replace_explorer(config.files.replace_explorer);
         icons.refresh();
     }
@@ -264,9 +306,10 @@ impl IconWindow {
 }
 
 impl Icons {
-    fn new(below: HWND, folders: Vec<PathBuf>, saved: Saved) -> Self {
+    fn new(below: HWND, folders: Vec<PathBuf>, saved: Saved, groups: AppFolders) -> Self {
         Self {
             hwnd: Cell::default(),
+            me: OnceCell::new(),
             below,
             folders,
             entries: RefCell::default(),
@@ -295,11 +338,23 @@ impl Icons {
             drop_target: RefCell::default(),
             away: Cell::new(None),
             landing: Cell::new(None),
+            app_folders: Cell::new(true),
+            groups: RefCell::new(groups),
+            inside: RefCell::default(),
+            panel: RefCell::default(),
+            shut: Cell::new(None),
+            keep_shut: Cell::new(false),
+            partner: Cell::new(None),
+            joining: Cell::new(false),
+            shelf_wanted: Cell::new(None),
+            shelf: RefCell::default(),
+            drag_began: rs_ui::view::drag_message(),
         }
     }
 
-    fn attach(&self, hwnd: HWND) -> std::io::Result<()> {
+    fn attach(self: &Rc<Self>, hwnd: HWND) -> std::io::Result<()> {
         self.hwnd.set(hwnd);
+        let _ = self.me.set(Rc::downgrade(self));
         let (worker, answers) = Worker::start(hwnd, WM_APP_ANSWER)?;
         worker.templates();
         let _ = self.worker.set(worker);
@@ -318,6 +373,15 @@ impl Icons {
         }
         if let Err(error) = self.saved.borrow().save() {
             tracing::warn!(%error, "could not save the desktop");
+        }
+    }
+
+    fn save_groups(&self) {
+        if cfg!(test) {
+            return;
+        }
+        if let Err(error) = self.groups.borrow().save() {
+            tracing::warn!(%error, "could not save the app folders");
         }
     }
 
@@ -346,6 +410,13 @@ impl Icons {
         entry::arrange(&mut entries, self.saved.borrow().order, Group::None);
         let mut all = special();
         all.append(&mut entries);
+        if self.app_folders.get() {
+            let folders = self.fill_folders(&mut all);
+            let first = all.iter().take_while(|entry| entry.is_shell).count();
+            all.splice(first..first, folders);
+        } else {
+            self.inside.take();
+        }
         let keys: Vec<String> = all.iter().map(key_of).collect();
         let grid = self.grid();
         let near = self.landing.get().filter(|(_, when)| when.elapsed() < Duration::from_secs(4));
@@ -353,9 +424,23 @@ impl Icons {
         let cells = {
             let saved = self.saved.borrow();
             let nothing = HashMap::new();
-            let known = if saved.auto { &nothing } else { &saved.cells };
+            let places = self.places(&saved.cells);
+            let known = if saved.auto { &nothing } else { &places };
             grid.arrange(&keys, known, near.filter(|_| !saved.auto))
         };
+        let moved = {
+            let mut groups = self.groups.borrow_mut();
+            let mut moved = false;
+            for (entry, &cell) in all.iter().zip(&cells) {
+                if let Some(group) = folders::id_of(&entry.path).and_then(|id| groups.get_mut(id)) {
+                    moved |= group.cell.replace(cell) != Some(cell);
+                }
+            }
+            moved
+        };
+        if moved {
+            self.save_groups();
+        }
         let index_of = |path: &PathBuf| all.iter().position(|entry| entry.path == *path);
         self.selected.replace(chosen.iter().filter_map(index_of).collect());
         self.focus.set(self.selected.borrow().first().copied());
@@ -374,6 +459,357 @@ impl Icons {
         // SAFETY: our own live window; no callback is passed.
         unsafe { SetTimer(Some(self.hwnd.get()), TRIM_TIMER, TRIM_DELAY, None) };
         self.repaint();
+        self.update_panel();
+    }
+
+    /// Takes what is in a folder out of the list. Returns the folders. An icon that is missing
+    /// right now keeps its place, since installers delete shortcuts and make them again.
+    fn fill_folders(&self, all: &mut Vec<Entry>) -> Vec<Entry> {
+        let groups = self.groups.borrow();
+        let wanted: HashSet<&str> = groups
+            .0
+            .iter()
+            .flat_map(|group| group.members.iter().map(|member| member.key.as_str()))
+            .collect();
+        let mut taken = HashMap::new();
+        all.retain(|entry| {
+            let key = key_of(entry);
+            let inside = wanted.contains(key.as_str());
+            if inside {
+                taken.insert(key, entry.clone());
+            }
+            !inside
+        });
+        let (mut inside, mut folders) = (HashMap::new(), Vec::new());
+        for group in &groups.0 {
+            let apps: Vec<Entry> =
+                group.members.iter().filter_map(|member| taken.remove(&member.key)).collect();
+            if !apps.is_empty() {
+                inside.insert(group.id, apps);
+                folders.push(group.entry());
+            }
+        }
+        self.inside.replace(inside);
+        folders
+    }
+
+    /// Where the icons were, also those that have been in a folder or are one.
+    fn places(
+        &self,
+        saved: &HashMap<String, crate::layout::Cell>,
+    ) -> HashMap<String, crate::layout::Cell> {
+        let mut places = saved.clone();
+        for group in &self.groups.borrow().0 {
+            let folder = (folders::path_of(group.id).display().to_string(), group.cell);
+            let members = group.members.iter().map(|member| (member.key.clone(), member.home));
+            for (key, cell) in members.chain([folder]) {
+                if let Some(cell) = cell {
+                    places.entry(key).or_insert(cell);
+                }
+            }
+        }
+        places
+    }
+
+    // App folders.
+
+    /// What is in a folder, for its window.
+    pub fn inside(&self, id: u32) -> Vec<Entry> {
+        self.inside.borrow().get(&id).cloned().unwrap_or_default()
+    }
+
+    pub fn title(&self, entry: &Entry) -> String {
+        if is_folder(entry) {
+            return entry.name.clone();
+        }
+        entry.display_name(self.show_extensions.get()).to_owned()
+    }
+
+    pub fn folder_name(&self, id: u32) -> String {
+        self.groups.borrow_mut().get_mut(id).map(|group| group.name.clone()).unwrap_or_default()
+    }
+
+    pub fn rename_folder(&self, id: u32, name: &str) {
+        if name.is_empty() || self.folder_name(id) == name {
+            return;
+        }
+        if let Some(group) = self.groups.borrow_mut().get_mut(id) {
+            group.name = name.chars().take(60).collect();
+        }
+        self.save_groups();
+        self.refresh();
+    }
+
+    pub fn reorder(&self, id: u32, key: &str, before: Option<&str>) {
+        self.groups.borrow_mut().reorder(id, key, before);
+        self.save_groups();
+        self.refresh();
+    }
+
+    /// Puts an icon back on the desktop: where the pointer is, or next to the folder.
+    pub fn take_out(&self, id: u32, key: &str, at: Option<POINT>) {
+        self.close_panel();
+        let screen = screen();
+        let cell = self.groups.borrow_mut().get_mut(id).and_then(|group| group.cell);
+        let near = match at {
+            Some(POINT { x, y }) => (
+                (x - screen.rect.left) as f32 / screen.scale,
+                (y - screen.rect.top) as f32 / screen.scale,
+            ),
+            None => self.grid().place(cell.unwrap_or_default()).center(),
+        };
+        self.landing.set(Some((near, Instant::now())));
+        let last = self.groups.borrow_mut().take_out(id, key);
+        self.bring_back(id, last);
+    }
+
+    /// Takes a whole folder apart.
+    fn dissolve(&self, id: u32) {
+        self.close_panel();
+        self.landing.set(None);
+        let members = self.groups.borrow_mut().dissolve(id);
+        self.bring_back(id, members);
+    }
+
+    fn bring_back(&self, id: u32, members: impl IntoIterator<Item = Member>) {
+        {
+            let mut saved = self.saved.borrow_mut();
+            if self.groups.borrow_mut().get_mut(id).is_none() {
+                saved.cells.remove(&folders::path_of(id).display().to_string());
+            }
+            for Member { key, home } in members {
+                if let Some(cell) = home.filter(|cell| !saved.cells.values().any(|old| old == cell))
+                {
+                    saved.cells.insert(key, cell);
+                }
+            }
+        }
+        self.save_groups();
+        self.selected.take();
+        self.refresh();
+    }
+
+    /// Puts the selection into the folder at `index`, or into a new one with the icon there.
+    fn join(&self, index: usize) {
+        let Some(target) = self.entries.borrow().get(index).cloned() else { return };
+        let (members, target_member, cell) = {
+            let (entries, cells) = (self.entries.borrow(), self.cells.borrow());
+            let member = |index: usize| Member {
+                key: key_of(&entries[index]),
+                home: cells.get(index).copied(),
+            };
+            let selected = self.selected.borrow();
+            let members: Vec<Member> =
+                selected.iter().copied().filter(|&other| other != index).map(member).collect();
+            (members, member(index), cells.get(index).copied().unwrap_or_default())
+        };
+        if members.is_empty() {
+            return;
+        }
+        let known = folders::id_of(&target.path);
+        let id = {
+            let mut groups = self.groups.borrow_mut();
+            match known {
+                Some(id) => {
+                    groups.add(id, members);
+                    id
+                }
+                None => {
+                    let all = [target_member].into_iter().chain(members).collect();
+                    groups.make("Folder", cell, all)
+                }
+            }
+        };
+        self.save_groups();
+        self.refresh();
+        let path = folders::path_of(id);
+        let index = self.entries.borrow().iter().position(|entry| entry.path == path);
+        self.selected.replace(index.into_iter().collect());
+        self.focus.set(index);
+        if known.is_none() {
+            // Like any new folder.
+            self.start_rename();
+        }
+    }
+
+    /// Whether the selection could go into a folder: neither folders nor the Recycle Bin.
+    fn can_join(&self) -> bool {
+        let (entries, selected) = (self.entries.borrow(), self.selected.borrow());
+        self.app_folders.get()
+            && !selected.is_empty()
+            && selected
+                .iter()
+                .filter_map(|&index| entries.get(index))
+                .all(|entry| !is_folder(entry) && !is_bin(entry))
+    }
+
+    /// The icon that the dragged ones would share a folder with.
+    fn partner_at(&self, at: (f32, f32)) -> Option<usize> {
+        let index = self.under(at).filter(|index| !self.selected.borrow().contains(index))?;
+        let entry = self.entries.borrow().get(index).cloned()?;
+        if entry.is_dir || is_bin(&entry) || !self.can_join() {
+            return None;
+        }
+        // Between two icons one wants to move, not to join.
+        let size = self.saved.borrow().size.icon();
+        let cell = self.grid().place(*self.cells.borrow().get(index)?).inset(3.0, 3.0);
+        let picture = rect(cell.x, cell.y + 5.0, cell.w, size).middle(size + 14.0, size + 14.0);
+        picture.contains(at).then_some(index)
+    }
+
+    fn look_for_partner(&self, at: Option<(f32, f32)>) {
+        let partner = at.and_then(|at| self.partner_at(at));
+        if self.partner.replace(partner) == partner {
+            return;
+        }
+        let into_folder =
+            partner.is_some_and(|index| self.entries.borrow().get(index).is_some_and(is_folder));
+        self.joining.set(into_folder);
+        // SAFETY: our own live window; no callback is passed.
+        unsafe {
+            if partner.is_some() && !into_folder {
+                SetTimer(Some(self.hwnd.get()), JOIN_TIMER, JOIN_DELAY, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd.get()), JOIN_TIMER);
+            }
+        }
+    }
+
+    fn open_folder(&self, id: u32) {
+        if self.panel.borrow().as_ref().is_some_and(|panel| panel.view().id == id) {
+            return;
+        }
+        self.close_panel();
+        let Some(me) = self.me.get().and_then(Weak::upgrade) else { return };
+        let path = folders::path_of(id);
+        let index = self.entries.borrow().iter().position(|entry| entry.path == path);
+        let cell = index.and_then(|index| self.cells.borrow().get(index).copied());
+        let Some(cell) = cell else { return };
+        let screen = screen();
+        let place = self.grid().place(cell);
+        let size = self.saved.borrow().size.icon();
+        let icon = rect(place.x, place.y + 8.0, place.w, size).middle(size, size);
+        let RECT { left, top, right, bottom } = icon.to_pixels(screen.scale);
+        let (x, y) = (screen.rect.left, screen.rect.top);
+        let icon = RECT { left: left + x, top: top + y, right: right + x, bottom: bottom + y };
+        let count = self.inside(id).len();
+        match panel::open(&me, id, &screen, icon, count) {
+            Ok(window) => {
+                let hwnd = window.hwnd();
+                let (picture, side) = (window.picture(), window.view().side);
+                self.panel.replace(Some(window));
+                let (target, panel) = (self.hwnd.get().0 as isize, hwnd.0 as isize);
+                let arrived = move || {
+                    // SAFETY: posting from another thread is allowed; no pointers are passed.
+                    let _ = unsafe {
+                        let icons = Some(HWND(target as *mut _));
+                        PostMessageW(icons, WM_APP_ARRIVED, WPARAM(panel as usize), LPARAM(0))
+                    };
+                };
+                match picture {
+                    Ok(picture) => flow::play(picture, icon, side, true, arrived),
+                    Err(_) => arrived(),
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not open an app folder"),
+        }
+    }
+
+    /// The bar has noticed that somebody drags something.
+    fn show_shelf(&self) {
+        let Some(left) = self.shelf_wanted.get() else { return };
+        if self.shelf.borrow().is_none()
+            && let Some(me) = self.me.get().and_then(Weak::upgrade)
+        {
+            match ShelfWindow::create(&me, left) {
+                Ok(window) => _ = self.shelf.replace(Some(window)),
+                Err(error) => return tracing::warn!(%error, "no shelf"),
+            }
+        }
+        if let Some(shelf) = &*self.shelf.borrow() {
+            shelf.drag_began();
+        }
+    }
+
+    pub fn put_shelf_away(&self) {
+        // Not borrowed any more: this sends messages.
+        let shelf = self.shelf.take();
+        drop(shelf);
+        // SAFETY: our own live window; no callback is passed.
+        unsafe { SetTimer(Some(self.hwnd.get()), TRIM_TIMER, TRIM_DELAY, None) };
+    }
+
+    pub fn close_panel(&self) {
+        let Some(window) = self.panel.take() else { return };
+        self.shut.set(Some((window.view().id, Instant::now())));
+        let panel = Rc::clone(window.view());
+        // SAFETY: our own live window.
+        let shown = unsafe { IsWindowVisible(window.hwnd()) }.as_bool();
+        if shown && let Ok(picture) = window.picture() {
+            flow::play(picture, panel.icon, panel.side, false, || {});
+        }
+        drop(window);
+        panel.commit_rename();
+        // SAFETY: our own live window; no callback is passed.
+        unsafe { SetTimer(Some(self.hwnd.get()), TRIM_TIMER, TRIM_DELAY, None) };
+    }
+
+    /// After something has changed on the desktop.
+    fn update_panel(&self) {
+        let open = self.panel.borrow().as_ref().map(|panel| (panel.view().id, panel.view().count));
+        let Some((id, count)) = open else { return };
+        if self.inside.borrow().get(&id).map(Vec::len) != Some(count) {
+            return self.close_panel();
+        }
+        if let Some(panel) = &*self.panel.borrow() {
+            panel.repaint();
+        }
+    }
+
+    /// The picture if it is there already.
+    pub fn picture_now(&self, entry: &Entry) -> Option<Icon> {
+        self.picture(entry, self.pixels(screen().scale))
+    }
+
+    pub fn icon_in_panel(&self) -> f32 {
+        self.saved.borrow().size.icon().clamp(42.0, 56.0)
+    }
+
+    /// Only the picture of an icon, as large as `at`.
+    pub fn draw_small<I: Clone + PartialEq + std::hash::Hash>(
+        &self,
+        p: &mut Painter<'_, I>,
+        entry: &Entry,
+        at: Rect,
+        opacity: f32,
+    ) {
+        match self.picture(entry, self.pixels(p.scale())) {
+            Some(image) => p.icon(at, &image, opacity),
+            None => {
+                self.missing.set(self.missing.get() + 1);
+                p.glyph(at, '\u{E7C3}', at.h * 0.5, theme::faint());
+            }
+        }
+    }
+
+    /// A tile with the first apps in it.
+    fn draw_folder(&self, p: &mut Painter<'_, Id>, id: u32, icon: Rect, opacity: f32) {
+        let size = icon.h * 1.16;
+        let tile = icon.middle(size, size);
+        let radius = size * 0.27;
+        p.fill(tile, radius, theme::sheet().alpha(0.62 * opacity));
+        p.stroke(tile, radius, theme::text().alpha(0.22 * opacity));
+        let across = if size > 70.0 { 3 } else { 2 };
+        let (edge, gap) = (size * 0.13, size * 0.07);
+        let small = (size - 2.0 * edge - (across - 1) as f32 * gap) / across as f32;
+        let inside = self.inside.borrow();
+        for (index, app) in inside.get(&id).into_iter().flatten().take(across * across).enumerate()
+        {
+            let (column, row) = ((index % across) as f32, (index / across) as f32);
+            let (x, y) = (column * (small + gap), row * (small + gap));
+            let place = rect(tile.x + edge + x, tile.y + edge + y, small, small);
+            self.draw_small(p, app, place, opacity);
+        }
     }
 
     fn paths(&self) -> Vec<PathBuf> {
@@ -443,11 +879,11 @@ impl Icons {
             return;
         }
         let paths: Vec<(String, String)> = {
-            let entries = self.entries.borrow();
+            let (entries, inside) = (self.entries.borrow(), self.inside.borrow());
             let ends = |entry: &Entry| {
                 (format!("|{}", entry.path.display()), format!("|.{}", entry.extension()))
             };
-            entries.iter().map(ends).collect()
+            entries.iter().chain(inside.values().flatten()).map(ends).collect()
         };
         let size = format!("{}|", self.pixels(screen().scale));
         let wanted = |key: &str| {
@@ -490,6 +926,9 @@ impl Icons {
             unsafe { SetTimer(Some(self.hwnd.get()), TRIM_TIMER, TRIM_DELAY, None) };
         }
         self.repaint();
+        if let Some(shelf) = &*self.shelf.borrow() {
+            shelf.repaint();
+        }
     }
 
     // Doing things.
@@ -527,27 +966,44 @@ impl Icons {
     }
 
     fn open_selection(&self) {
-        for path in self.paths().into_iter().take(12) {
-            let name = path.display().to_string();
-            let what = match name.as_str() {
-                RECYCLE_BIN => "shell:RecycleBinFolder".into(),
-                NETWORK => "shell:NetworkPlacesFolder".into(),
-                // The folder itself would only open in explorer.exe.
-                CONTROL_PANEL => "control.exe".into(),
-                _ => name,
-            };
-            start(move || shell::launch(&what));
+        let paths = self.paths();
+        for path in paths.iter().filter(|path| folders::id_of(path).is_none()).take(12) {
+            self.launch(path);
         }
+        // There is room for one.
+        if let Some(id) = paths.iter().find_map(|path| folders::id_of(path)) {
+            self.open_folder(id);
+        }
+    }
+
+    pub fn launch(&self, path: &Path) {
+        let name = path.display().to_string();
+        let what = match name.as_str() {
+            RECYCLE_BIN => "shell:RecycleBinFolder".into(),
+            NETWORK => "shell:NetworkPlacesFolder".into(),
+            // The folder itself would only open in explorer.exe.
+            CONTROL_PANEL => "control.exe".into(),
+            _ => name,
+        };
+        start(move || shell::launch(&what));
     }
 
     fn invoke(&self, verb: &'static str) {
         if let Some(path) = self.paths().into_iter().next() {
-            let name = path.display().to_string();
-            start(move || match verb {
-                "runas" => shell::launch_elevated(&name),
-                _ => shell::invoke(&name, verb),
-            });
+            self.invoke_on(&path, verb);
         }
+    }
+
+    pub fn invoke_on(&self, path: &Path, verb: &'static str) {
+        let name = path.display().to_string();
+        start(move || match verb {
+            "runas" => shell::launch_elevated(&name),
+            _ => shell::invoke(&name, verb),
+        });
+    }
+
+    pub fn recycle(&self, path: PathBuf) {
+        self.run(Operation::Recycle(vec![path]));
     }
 
     fn put_on_clipboard(&self, cut: bool) {
@@ -595,11 +1051,14 @@ impl Icons {
     fn start_rename(&self) {
         let entry = {
             let entries = self.entries.borrow();
-            self.focus.get().and_then(|index| entries.get(index)).filter(|e| !e.is_shell).cloned()
+            self.focus
+                .get()
+                .and_then(|index| entries.get(index))
+                .filter(|e| !e.is_shell || is_folder(e))
+                .cloned()
         };
         let Some(entry) = entry else { return };
-        let name = entry.display_name(self.show_extensions.get()).to_owned();
-        self.rename.set(&name);
+        self.rename.set(&self.title(&entry));
         self.rename.select_all();
         self.renaming.replace(Some(entry.path));
         self.repaint();
@@ -607,6 +1066,10 @@ impl Icons {
 
     fn commit_rename(&self) {
         let Some(path) = self.renaming.take() else { return };
+        if let Some(id) = folders::id_of(&path) {
+            self.rename_folder(id, self.rename.text().trim());
+            return self.repaint();
+        }
         let entries = self.entries.borrow();
         let Some(entry) = entries.iter().find(|entry| entry.path == path) else { return };
         let shown = entry.display_name(self.show_extensions.get());
@@ -651,6 +1114,10 @@ impl Icons {
             saved.order = order;
             saved.cells.clear();
         }
+        for group in &mut self.groups.borrow_mut().0 {
+            group.cell = None;
+            group.members.iter_mut().for_each(|member| member.home = None);
+        }
         self.refresh();
         self.save();
     }
@@ -672,7 +1139,13 @@ impl Icons {
         };
         let Some(first) = first else { return };
         let mut items = vec![Item::new(OPEN, "Open").glyph('\u{E8E5}').hint("Enter")];
-        if count == 1 && is_bin(&first) {
+        if count == 1 && is_folder(&first) {
+            items.extend([
+                Item::new(RENAME, "Rename").glyph('\u{E8AC}').hint("F2"),
+                Item::separator(),
+                Item::new(DISSOLVE, "Take the folder apart").glyph('\u{E8A7}'),
+            ]);
+        } else if count == 1 && is_bin(&first) {
             items.push(Item::separator());
             items.push(Item::new(EMPTY_BIN, "Empty Recycle Bin").glyph('\u{E74D}').danger());
         } else {
@@ -687,6 +1160,9 @@ impl Icons {
                 items.push(Item::new(LOCATION, "Open file location").glyph('\u{E838}'));
             }
             let is_file = !first.is_shell;
+            if count > 1 && self.can_join() {
+                items.push(Item::new(JOIN, "Put into an app folder").glyph('\u{F168}'));
+            }
             items.extend([
                 Item::separator(),
                 Item::new(CUT, "Cut").glyph('\u{E8C6}').hint("Ctrl+X").enabled(is_file),
@@ -717,6 +1193,7 @@ impl Icons {
         view.extend([
             Item::separator(),
             Item::new(AUTO, "Auto arrange icons").checked(saved.auto),
+            Item::new(APP_FOLDERS, "App folders").checked(self.app_folders.get()),
             Item::new(SHOWN, "Show desktop icons").checked(saved.shown),
         ]);
         let sort = SORTS
@@ -751,6 +1228,7 @@ impl Icons {
             Item::separator(),
             Item::new(DISPLAY, "Display settings").glyph('\u{E7F4}'),
             Item::new(PERSONALIZE, "Personalize").glyph('\u{E771}'),
+            Item::new(FEATURES, "WinnyRust settings").glyph('\u{E777}'),
             Item::separator(),
             Item::new(OPEN_FOLDER, "Open the desktop folder").glyph('\u{E838}'),
             Item::new(MORE, "More options").glyph('\u{E712}'),
@@ -775,6 +1253,7 @@ impl Icons {
             UNDO => self.undo(),
             DISPLAY => start(|| shell::launch("ms-settings:display")),
             PERSONALIZE => start(|| shell::launch("ms-settings:personalization")),
+            FEATURES => start(|| shell::launch("ms-settings:winnyrust")),
             REFRESH => {
                 self.pictures.borrow_mut().clear();
                 self.refresh();
@@ -802,6 +1281,18 @@ impl Icons {
                 }
                 self.refresh();
             }
+            JOIN => {
+                let first = self.selected.borrow().first().copied();
+                if let Some(first) = first {
+                    self.join(first);
+                }
+            }
+            DISSOLVE => {
+                if let Some(id) = self.paths().iter().find_map(|path| folders::id_of(path)) {
+                    self.dissolve(id);
+                }
+            }
+            APP_FOLDERS => self.switch_folders(!self.app_folders.get()),
             AUTO => self.change(|saved| saved.auto = !saved.auto),
             SHOWN => self.change(|saved| saved.shown = !saved.shown),
             NEW_FOLDER => self.create("New folder", "", Operation::NewFolder),
@@ -828,9 +1319,26 @@ impl Icons {
         self.repaint();
     }
 
+    /// Every icon comes back to where it was, and goes into its folder again later.
+    fn switch_folders(&self, on: bool) {
+        self.close_panel();
+        self.app_folders.set(on);
+        if !cfg!(test)
+            && let Err(error) = rs_ipc::config::set("desktop", "app_folders", on)
+        {
+            tracing::warn!(%error, "could not save the setting");
+        }
+        self.refresh();
+    }
+
     /// The folder of the program behind a shortcut.
     fn open_location(&self) {
-        let Some(link) = self.paths().into_iter().next() else { return };
+        if let Some(link) = self.paths().into_iter().next() {
+            self.open_location_of(link);
+        }
+    }
+
+    pub fn open_location_of(&self, link: PathBuf) {
         start(move || {
             let link = link.display().to_string();
             match rs_ui::redirect::read_link(&link) {
@@ -872,8 +1380,11 @@ impl Icons {
                 if !chosen || ctrl || shift {
                     self.choose(index, ctrl, shift);
                 }
+                let folder = self.entries.borrow().get(index).and_then(|e| folders::id_of(&e.path));
+                let shut = self.shut.get().filter(|(_, when)| when.elapsed() < JUST_NOW);
+                self.keep_shut.set(folder.is_some() && shut.map(|(id, _)| id) == folder);
                 if button == Button::Left {
-                    if count == 2 && !ctrl && !shift {
+                    if count == 2 && !ctrl && !shift && folder.is_none() {
                         self.pressed.set(None);
                         self.open_selection();
                     } else {
@@ -907,6 +1418,7 @@ impl Icons {
         if under != self.hwnd.get() && under != self.below && !items.is_empty() {
             self.pressed.set(None);
             self.drag.set(None);
+            self.look_for_partner(None);
             self.repaint();
             // SAFETY: no arguments. OLE takes the mouse over from here.
             let _ = unsafe { ReleaseCapture() };
@@ -922,6 +1434,7 @@ impl Icons {
         let target = self.under(at).filter(|index| !self.selected.borrow().contains(index));
         let target = target.and_then(|index| self.entries.borrow().get(index).cloned());
         let target = target.filter(|entry| entry.is_dir || is_bin(entry)).map(|entry| entry.path);
+        self.look_for_partner(target.is_none().then_some(at));
         self.drop_target.replace(target);
         self.repaint();
     }
@@ -935,6 +1448,9 @@ impl Icons {
         let pressed = self.pressed.take();
         self.marquee.set(None);
         let target = self.drop_target.take();
+        let partner = self.partner.get().filter(|_| self.joining.get());
+        self.look_for_partner(None);
+        self.joining.set(false);
         let Some(by) = self.drag.take() else {
             // A click on one of several selected icons selects only that one.
             if let Some((index, _)) = pressed
@@ -942,9 +1458,17 @@ impl Icons {
                 && !key_down(VK_SHIFT)
             {
                 self.choose(index, false, false);
+                let id = self.entries.borrow().get(index).and_then(|e| folders::id_of(&e.path));
+                // One click, as on a phone.
+                if let Some(id) = id.filter(|_| !self.keep_shut.get()) {
+                    self.open_folder(id);
+                }
             }
             return self.repaint();
         };
+        if let Some(partner) = partner {
+            return self.join(partner);
+        }
         if let Some(target) = target {
             let items = self.files();
             if target == Path::new(RECYCLE_BIN) {
@@ -1101,6 +1625,15 @@ impl Icons {
         let dragged = selected && self.drag.get().is_some();
         let pale = dragged || self.cut.borrow().contains(&entry.path);
         let opacity = if pale { 0.45 } else { 1.0 };
+        let joins = self.joining.get() && self.partner.get() == Some(index);
+        let joins = p.spring(("joins", &entry.path), f32::from(joins), Feel::BOUNCY);
+        if joins > 0.02 {
+            // The folder that would be made grows behind the icon.
+            let wide = size * (1.0 + 0.36 * joins);
+            let icon = rect(place.x, place.y + 5.0, place.w, size).middle(wide, wide);
+            p.fill(icon, wide * 0.27, theme::accent().alpha(0.55 * joins.min(1.0)));
+            p.stroke(icon, wide * 0.27, theme::text().alpha(0.5 * joins.min(1.0)));
+        }
         self.draw_picture(p, entry, place, size, opacity);
         let name = Rect { y: place.y + size + 9.0, h: 34.0, ..place };
         if self.renaming.borrow().as_ref() == Some(&entry.path) {
@@ -1111,7 +1644,7 @@ impl Icons {
             self.rename.draw(p, field.inset(5.0, 0.0), theme::CAPTION, "", true);
             self.rename_place.set(field);
         } else {
-            let shown = entry.display_name(self.show_extensions.get());
+            let shown = &self.title(entry);
             // One line stands right below the picture, where the first of two would be.
             // So does a long word that cannot be broken.
             let one = p.text_width(shown, NAME) <= name.w || !shown.contains([' ', '-']);
@@ -1129,12 +1662,9 @@ impl Icons {
         opacity: f32,
     ) {
         let icon = rect(at.x, at.y + 5.0, at.w, size).middle(size, size);
-        match self.picture(entry, self.pixels(p.scale())) {
-            Some(image) => p.icon(icon, &image, opacity),
-            None => {
-                self.missing.set(self.missing.get() + 1);
-                p.glyph(icon, '\u{E7C3}', size * 0.5, theme::faint());
-            }
+        match folders::id_of(&entry.path) {
+            Some(id) => self.draw_folder(p, id, icon, opacity),
+            None => self.draw_small(p, entry, icon, opacity),
         }
     }
 }
@@ -1176,6 +1706,10 @@ const NEW_FOLDER: u32 = 18;
 const NEW_FILE: u32 = 19;
 const DISPLAY: u32 = 20;
 const PERSONALIZE: u32 = 21;
+const JOIN: u32 = 22;
+const DISSOLVE: u32 = 23;
+const APP_FOLDERS: u32 = 24;
+const FEATURES: u32 = 25;
 /// One for each of `Size::ALL`, `SORTS` and the first templates.
 const SIZE: u32 = 30;
 const SORT: u32 = 40;
@@ -1278,10 +1812,29 @@ impl View for Icons {
             WM_APP_ANSWER => self.take_answers(),
             WM_APP_CHANGED => self.refresh(),
             WM_APP_DONE => self.take_finished(),
+            WM_APP_ARRIVED => {
+                let panel = HWND(w.0 as *mut _);
+                if let Some(window) = &*self.panel.borrow()
+                    && window.hwnd() == panel
+                {
+                    window.show();
+                }
+                // Not while anything is borrowed: this sends messages.
+                if self.panel.borrow().as_ref().is_some_and(|window| window.hwnd() == panel) {
+                    panel::focus(panel);
+                }
+            }
             WM_SETTINGCHANGE if w.0 as u32 == SPI_SETWORKAREA.0 => self.refresh(),
+            _ if msg == self.drag_began => self.show_shelf(),
             _ if msg == theme::changed_message() => {
                 // SAFETY: our own live window; no callback is passed.
                 unsafe { SetTimer(Some(hwnd), TRIM_TIMER, TRIM_DELAY, None) };
+            }
+            WM_TIMER if w.0 == JOIN_TIMER => {
+                // SAFETY: our own live window.
+                let _ = unsafe { KillTimer(Some(hwnd), JOIN_TIMER) };
+                self.joining.set(self.partner.get().is_some());
+                self.repaint();
             }
             WM_TIMER if w.0 == TRIM_TIMER => {
                 self.keep_pictures();
@@ -1355,7 +1908,8 @@ mod tests {
     fn window(folders: Vec<PathBuf>) -> (Rc<Icons>, ViewWindow<Icons>) {
         // SAFETY: OLE for this test thread.
         let _ = unsafe { OleInitialize(None) };
-        let icons = Rc::new(Icons::new(HWND::default(), folders, Saved::default()));
+        let icons =
+            Rc::new(Icons::new(HWND::default(), folders, Saved::default(), AppFolders::default()));
         let options = ViewOptions {
             class: "rs-desktop-icons-test",
             title: "",
@@ -1440,6 +1994,93 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    fn index_of(icons: &Icons, name: &str) -> usize {
+        icons.entries.borrow().iter().position(|entry| entry.name == name).unwrap()
+    }
+
+    /// Drags one icon onto the middle of the picture of another one.
+    fn drag_onto(icons: &Icons, from: &str, to: &str, wait: bool) {
+        let place = |index: usize| {
+            let cell = icons.grid().place(icons.cells.borrow()[index]);
+            (cell.center().0, cell.y + 28.0)
+        };
+        let (index, target) = (index_of(icons, from), place(index_of(icons, to)));
+        icons.press(Some(Id::Item(index)), Button::Left, place(index), 1);
+        icons.drag.set(Some((9.0, 9.0)));
+        icons.look_for_partner(Some(target));
+        if wait {
+            icons.message(icons.hwnd.get(), WM_TIMER, WPARAM(JOIN_TIMER), LPARAM(0));
+        }
+        icons.release();
+        icons.commit_rename();
+    }
+
+    #[test]
+    fn one_icon_on_another_makes_a_folder() {
+        let folder = sandbox("group");
+        let (icons, window) = window(vec![folder.clone()]);
+        let homes = icons.saved.borrow().cells.clone();
+        let count = icons.entries.borrow().len();
+        drag_onto(&icons, "a.txt", "b.txt", false);
+        assert!(icons.groups.borrow().0.is_empty(), "only passing by");
+        icons.saved.borrow_mut().cells = homes.clone();
+        icons.refresh();
+
+        drag_onto(&icons, "a.txt", "b.txt", true);
+        assert_eq!(icons.entries.borrow().len(), count - 1);
+        let names = |icons: &Icons| {
+            icons.inside(1).iter().map(|entry| entry.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&icons), ["b.txt", "a.txt"]);
+        icons.rename_folder(1, "Mine");
+        window.snapshot().unwrap();
+        // Joining another one does not wait.
+        drag_onto(&icons, "صورة.txt", "Mine", false);
+        assert_eq!(icons.inside(1).len(), 3);
+        assert!(folder.join("a.txt").exists(), "no file is moved");
+
+        icons.switch_folders(false);
+        assert_eq!(icons.saved.borrow().cells, homes, "everything is back where it was");
+        icons.switch_folders(true);
+        assert_eq!(icons.inside(1).len(), 3);
+
+        // Gone for a moment, as when a program is updated.
+        std::fs::remove_file(folder.join("a.txt")).unwrap();
+        icons.refresh();
+        assert_eq!(names(&icons), ["b.txt", "صورة.txt"]);
+        std::fs::write(folder.join("a.txt"), "").unwrap();
+        icons.refresh();
+        assert_eq!(names(&icons), ["b.txt", "a.txt", "صورة.txt"]);
+
+        let key = |name: &str| folder.join(name).display().to_string().to_lowercase();
+        icons.take_out(1, &key("a.txt"), None);
+        icons.take_out(1, &key("b.txt"), None);
+        assert!(icons.groups.borrow().0.is_empty() && icons.entries.borrow().len() == count);
+        let cells = icons.cells.borrow();
+        assert_eq!(cells.iter().collect::<HashSet<_>>().len(), count, "each has its own place");
+        drop(cells);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_folder_opens_and_closes() {
+        let folder = sandbox("open");
+        let (icons, _window) = window(vec![folder.clone()]);
+        drag_onto(&icons, "a.txt", "b.txt", true);
+        icons.open_folder(1);
+        let panel = icons.panel.borrow().as_ref().map(ViewWindow::snapshot).unwrap().unwrap();
+        assert!(panel.0 > 200 && panel.1 > 100);
+        icons.rename_folder(1, "Texts");
+        assert_eq!(icons.entries.borrow()[index_of(&icons, "Texts")].path, folders::path_of(1));
+        assert!(icons.panel.borrow().is_some());
+        std::fs::remove_file(folder.join("a.txt")).unwrap();
+        icons.refresh();
+        assert!(icons.panel.borrow().is_none(), "it would have the wrong size");
+        icons.dissolve(1);
+        assert!(icons.inside.borrow().is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn dropping_on_a_folder_moves_into_it() {
         let folder = sandbox("into");
@@ -1461,6 +2102,86 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// `cargo test --release -p rs-desktop -- --ignored --nocapture live`
+    #[test]
+    #[ignore = "shows windows for two seconds"]
+    fn live() {
+        use windows::Win32::{
+            System::{
+                ProcessStatus::{
+                    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+                },
+                Threading::GetProcessTimes,
+            },
+            UI::WindowsAndMessaging::{
+                DispatchMessageW, GetForegroundWindow, IsWindow, MSG, PM_REMOVE, PeekMessageW,
+            },
+        };
+        let memory = || {
+            let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+            let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+            // SAFETY: the structure is as large as stated.
+            unsafe {
+                let pointer = (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>();
+                GetProcessMemoryInfo(GetCurrentProcess(), pointer, size).unwrap();
+            }
+            counters.PrivateUsage as f64 / 1048576.0
+        };
+        let busy = || {
+            let mut times = [windows::Win32::Foundation::FILETIME::default(); 4];
+            let [a, b, kernel, user] = &mut times;
+            // SAFETY: valid out-pointers.
+            unsafe { GetProcessTimes(GetCurrentProcess(), a, b, kernel, user).unwrap() };
+            f64::from(times[2].dwLowDateTime.wrapping_add(times[3].dwLowDateTime)) / 1e4
+        };
+        let pump = |milliseconds: u64| {
+            let end = Instant::now() + Duration::from_millis(milliseconds);
+            let mut msg = MSG::default();
+            while Instant::now() < end {
+                // SAFETY: a valid out-pointer; messages of this thread.
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let folders = [FOLDERID_Desktop, FOLDERID_PublicDesktop].iter().filter_map(known).collect();
+        let (icons, window) = window(folders);
+        window.snapshot().unwrap();
+        pump(700);
+        window.snapshot().unwrap();
+        pump(300);
+        println!("without folders: {:.1} MB", memory());
+        icons.selected.replace((2..9).collect());
+        icons.join(1);
+        icons.renaming.take();
+        window.snapshot().unwrap();
+        println!("with a folder: {:.1} MB", memory());
+        for turn in 0..4 {
+            let start = Instant::now();
+            icons.open_folder(1);
+            let opened = start.elapsed();
+            let hwnd = icons.panel.borrow().as_ref().map(ViewWindow::hwnd);
+            pump(500);
+            let quiet = busy();
+            pump(300);
+            // SAFETY: no pointers.
+            let front = Some(unsafe { GetForegroundWindow() }) == hwnd;
+            println!(
+                "{turn}: open after {opened:?}, in front {front}, {:.1} MB, {:.1} ms work while it rests",
+                memory(),
+                busy() - quiet
+            );
+            icons.close_panel();
+            pump(350);
+            // SAFETY: a handle by value.
+            assert!(!unsafe { IsWindow(hwnd) }.as_bool(), "really gone");
+            println!("   closed: {:.1} MB", memory());
+        }
+    }
+
     /// `RS_PICTURES=folder cargo test -p rs-desktop -- --ignored pictures`
     #[test]
     #[ignore = "needs a folder for the pictures"]
@@ -1475,5 +2196,25 @@ mod tests {
             icons.take_answers();
         }
         window.save_picture(&target.join("desktop.bmp")).unwrap();
+        let cells: Vec<usize> = (0..icons.entries.borrow().len())
+            .filter(|&index| !icons.entries.borrow()[index].is_shell)
+            .collect();
+        icons.selected.replace(cells.iter().copied().skip(1).take(6).collect());
+        icons.join(cells[0]);
+        icons.rename_folder(1, "Games");
+        icons.renaming.take();
+        icons.selected.replace(cells.iter().copied().skip(3).take(2).collect());
+        icons.join(cells[5]);
+        icons.renaming.take();
+        icons.selected.take();
+        icons.open_folder(1);
+        for _ in 0..80 {
+            window.snapshot().unwrap();
+            icons.panel.borrow().as_ref().unwrap().snapshot().unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+            icons.take_answers();
+        }
+        window.save_picture(&target.join("folders.bmp")).unwrap();
+        icons.panel.borrow().as_ref().unwrap().save_picture(&target.join("panel.bmp")).unwrap();
     }
 }

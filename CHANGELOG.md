@@ -1,5 +1,32 @@
 # Changes
 
+## 0.2.0
+
+**App folders on the desktop**
+
+- Drop one icon onto another, wait a moment, and both are in a folder, as on a phone. One click opens it.
+- Inside, icons can be put in order, started, or dragged out again. A click on the name changes it.
+- No file is moved. Switch it off and every icon is back in its place.
+
+**Spaces** (Win+Y, or the new button on the taskbar)
+
+- Give a name to what is open and where. One click later opens all of it again, each window in its place.
+- Programs that are open already are only moved.
+
+**Shelf**
+
+- Drag files to the side of the screen and leave them there while you look for the right folder. Then drag them out, one by one or all together.
+- It appears only while you drag something, or while something lies on it.
+
+**Windows move when they are minimized**
+
+- They were just gone before. Now they flow into their button on the taskbar, and out of it again. App folders do the same.
+- Three choices: Flow, Shrink (as in Windows) and Off.
+
+**Easier to find**
+
+- Settings has one page, WinnyRust, for everything it adds, each with a switch. It is also in the menus of the desktop and the taskbar.
+
 ## 0.1.8
 
 **Games in full screen**

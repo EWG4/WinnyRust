@@ -31,6 +31,16 @@ as wide as the screen.
 |---|---|---|
 | ![Quick settings](docs/images/quick-settings.png) | ![Volume mixer](docs/images/sound.png) | ![Calendar](docs/images/calendar.png) |
 
+**Spaces** (Win+Y) open all programs of a task again, each in its place. Minimized windows flow into their button,
+shrink as in Windows, or just go.
+
+## Desktop
+
+- **App folders:** drop one icon onto another, as on a phone. No file is moved.
+- **Shelf:** drag files to the side of the screen, and out again when you have found the right folder.
+
+Each of these has a switch in Settings > WinnyRust.
+
 ## Start and search
 
 | Start | Search for apps, files and settings |

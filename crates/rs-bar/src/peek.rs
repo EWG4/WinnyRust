@@ -80,7 +80,7 @@ impl Peek {
 }
 
 /// Where the window is, or where it will be once it is no longer minimized.
-fn place(source: HWND, picture: SIZE) -> Option<RECT> {
+pub fn place(source: HWND, picture: SIZE) -> Option<RECT> {
     // SAFETY: the calls tolerate stale windows. Sizes and out-pointers are right.
     unsafe {
         if !IsIconic(source).as_bool() {
@@ -108,6 +108,20 @@ fn place(source: HWND, picture: SIZE) -> Option<RECT> {
         let normal = RECT { left: left + x, top: top + y, right: right + x, bottom: bottom + y };
         Some(without_border(normal, picture))
     }
+}
+
+/// Whether a window is as large as its screen, or will be.
+pub fn covers_screen(source: HWND) -> bool {
+    let Some(at) = place(source, SIZE::default()) else { return false };
+    // SAFETY: passed by value.
+    let monitor = unsafe { MonitorFromWindow(source, MONITOR_DEFAULTTONEAREST) };
+    Monitor::query(monitor).is_some_and(|monitor| {
+        let screen = monitor.rect;
+        at.left <= screen.left
+            && at.top <= screen.top
+            && at.right >= screen.right
+            && at.bottom >= screen.bottom
+    })
 }
 
 /// Windows have invisible borders on the left, on the right and below, which are not in the

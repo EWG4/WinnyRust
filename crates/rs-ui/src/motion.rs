@@ -6,7 +6,10 @@
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
+    sync::atomic::{AtomicU8, Ordering},
 };
+
+use rs_ipc::config::Movement;
 
 use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
 
@@ -44,6 +47,20 @@ impl Default for Motion {
     fn default() -> Self {
         Self { springs: HashMap::new(), enabled: enabled(), moving: false, step: 0.0 }
     }
+}
+
+static MOVEMENT: AtomicU8 = AtomicU8::new(0);
+
+/// How windows are minimized, from the settings.
+pub fn set_movement(movement: Movement) {
+    MOVEMENT.store(movement as u8, Ordering::Relaxed);
+}
+
+/// The same, and [`Movement::Off`] if Windows is told not to animate anything.
+pub fn movement() -> Movement {
+    let chosen = MOVEMENT.load(Ordering::Relaxed);
+    let chosen = Movement::ALL.iter().find(|(movement, ..)| *movement as u8 == chosen);
+    chosen.filter(|_| enabled()).map_or(Movement::Off, |(movement, ..)| *movement)
 }
 
 /// "Animation effects" in the Windows settings.

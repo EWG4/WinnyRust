@@ -54,14 +54,13 @@ fn drop_target(folder: &Path) -> Result<IDropTarget> {
     unsafe { ops::item(folder)?.BindToHandler(None, &BHID_SFUIObject) }
 }
 
-/// Lets the user drag `items` anywhere. Returns when they are dropped.
-pub fn drag(hwnd: HWND, items: &[PathBuf]) -> Result<()> {
+/// Lets the user drag `items` anywhere. Returns when they are dropped, and what was done.
+pub fn drag(hwnd: HWND, items: &[PathBuf]) -> Result<DROPEFFECT> {
     let data = data_object(items)?;
     let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
     // SAFETY: the data object is alive. Without a source of our own, the shell provides one,
     // with the usual picture under the pointer.
-    unsafe { SHDoDragDrop(Some(hwnd), &data, None, allowed)? };
-    Ok(())
+    unsafe { SHDoDragDrop(Some(hwnd), &data, None, allowed) }
 }
 
 /// OLE calls a drop target only on the thread that registered it, and `Agile = false` keeps

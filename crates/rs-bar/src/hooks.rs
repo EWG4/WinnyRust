@@ -3,6 +3,9 @@
 
 use std::cell::Cell;
 
+use rs_ui::view;
+use windows::core::w;
+
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::{
@@ -10,13 +13,15 @@ use windows::Win32::{
         WindowsAndMessaging::{
             CHILDID_SELF, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY,
             EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE,
-            EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-            EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GA_ROOT, GUI_INMOVESIZE,
-            GUITHREADINFO, GetAncestor, GetGUIThreadInfo, OBJID_WINDOW, PostMessageW,
-            WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+            EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+            FindWindowW, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetGUIThreadInfo,
+            OBJID_WINDOW, PostMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
         },
     },
 };
+
+use crate::windows_list::class_name;
 
 /// What happened since the last look. Events only set flags, so a burst costs one refresh.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -118,6 +123,16 @@ impl Hooks {
     }
 }
 
+/// The desktop has a shelf for what is dragged.
+fn tell_desktop() {
+    // SAFETY: a static string that ends with NUL; posting takes no pointers.
+    let _ = unsafe {
+        FindWindowW(w!("rs-desktop-icons"), None).and_then(|desktop| {
+            PostMessageW(Some(desktop), view::drag_message(), WPARAM(0), LPARAM(0))
+        })
+    };
+}
+
 unsafe extern "system" fn on_event(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -136,6 +151,10 @@ unsafe extern "system" fn on_event(
     // Child windows are irrelevant. A destroyed window no longer has a root to compare with.
     if root != hwnd && !(event == EVENT_OBJECT_DESTROY && root.is_invalid()) {
         return;
+    }
+    if event == EVENT_OBJECT_SHOW && class_name(hwnd) == "SysDragImage" {
+        // The picture below the pointer. Windows has no other sign for a drag.
+        return tell_desktop();
     }
     let before = PENDING.get();
     let mut changes = before;

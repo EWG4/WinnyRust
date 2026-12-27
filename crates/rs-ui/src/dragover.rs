@@ -1,6 +1,5 @@
-//! Files dragged onto the bar: resting on a button brings its window up, so that they can be
-//! dropped there. Dropped on a button they open with that program, and a program dropped beside
-//! the buttons is pinned.
+//! Files dragged onto a window that does something with them itself, and leaves them where they are:
+//! the bar opens or pins them, the shelf remembers them.
 
 use std::{cell::RefCell, rc::Weak};
 
@@ -107,7 +106,7 @@ impl Target {
         let mut point = POINT { x: at.x, y: at.y };
         // SAFETY: `point` is a valid in/out pointer.
         let _ = unsafe { ScreenToClient(self.hwnd, &mut point) };
-        let margin = rs_ui::view::margin_of(self.hwnd);
+        let margin = crate::view::margin_of(self.hwnd);
         (point.x - margin, point.y - margin)
     }
 

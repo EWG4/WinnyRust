@@ -16,7 +16,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-use crate::{geometry::Color, text::Type};
+use crate::{geometry::Color, motion, text::Type};
 
 // Heavier than usual, for letters that are easy to see and not sharp.
 pub const SMALL: Type = Type::text(11.0, 590);
@@ -165,6 +165,7 @@ pub fn colors_of(ui: &UiConfig) -> Colors {
 
 /// Applies to this thread.
 pub fn apply(ui: &UiConfig) {
+    motion::set_movement(ui.movement);
     let percent = |value: u32, least, most| value.clamp(least, most) as f32 / 100.0;
     LOOK.set(Some(Look {
         design: ui.design,

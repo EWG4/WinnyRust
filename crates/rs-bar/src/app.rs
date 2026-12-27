@@ -18,7 +18,7 @@ use rs_ipc::{
     slideshow, taskbar,
 };
 use rs_ui::{
-    backdrop,
+    backdrop, dragover,
     geometry::Color,
     host,
     image::{Icon, Image},
@@ -40,11 +40,11 @@ use windows::{
             Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
         },
         UI::WindowsAndMessaging::{
-            DBT_DEVNODES_CHANGED, GetCursorPos, HSHELL_APPCOMMAND, HSHELL_LANGUAGE, IsWindow,
-            KillTimer, PostMessageW, PostQuitMessage, RegisterShellHookWindow,
-            RegisterWindowMessageW, SendNotifyMessageW, SetForegroundWindow, SetTimer,
-            WINDOW_EX_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
-            WM_HOTKEY, WM_POWERBROADCAST, WM_TIMER, WS_POPUP,
+            DBT_DEVNODES_CHANGED, GetCursorPos, HSHELL_APPCOMMAND, HSHELL_GETMINRECT,
+            HSHELL_LANGUAGE, IsWindow, KillTimer, PostMessageW, PostQuitMessage,
+            RegisterShellHookWindow, RegisterWindowMessageW, SHELLHOOKINFO, SendNotifyMessageW,
+            SetForegroundWindow, SetTimer, WINDOW_EX_STYLE, WM_APP, WM_CLIPBOARDUPDATE,
+            WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_POWERBROADCAST, WM_TIMER, WS_POPUP,
         },
     },
     core::w,
@@ -58,10 +58,11 @@ use crate::{
     clips::{self, Clips, ClipsCard, Content},
     clock,
     desktops::Desktops,
-    dragover, drives,
+    drives,
     emoji::EmojiCard,
     flyouts::{Act, NetworkCard, Overflow, Owner, Sound},
     fullscreen::{self, Foreground},
+    genie,
     hooks::{self, Changes, Hooks},
     hotkeys::{self, Action as Shortcut, Switch},
     icons::{Answer, AppInfo, Job, Pin, Worker},
@@ -76,6 +77,7 @@ use crate::{
     screen::Colors,
     snip::{self, Snip},
     sounds,
+    spaces::{self, Opening, Running, Spaces, SpacesCard},
     status::{self, Status, Watch},
     switcher::{self, Switcher},
     telemetry::Telemetry,
@@ -133,6 +135,8 @@ const SLIDE_TIMER: usize = 17;
 const DEVICE_TIMER: usize = 18;
 const PEEK_TIMER: usize = 19;
 const DISPLAY_TIMER: usize = 20;
+const SPACE_TIMER: usize = 21;
+const SPACE_INTERVAL: u32 = 700;
 /// Until Windows has decided whether a new device works, in milliseconds.
 const DEVICE_DELAY: u32 = 1500;
 
@@ -243,6 +247,9 @@ struct App {
     cleared: Cell<Option<Duration>>,
     /// Goes into the program behind as soon as it has the keyboard.
     typing: RefCell<Option<Typing>>,
+    spaces: Rc<Spaces>,
+    /// A space whose programs are still starting.
+    opening: RefCell<Option<Opening>>,
     /// The volume, while its keys are pressed.
     level: RefCell<Option<ViewWindow<Level>>>,
     snip: RefCell<Option<Snip>>,
@@ -457,6 +464,8 @@ pub fn run(config: Config, mode: RunMode, pipe: &str) -> anyhow::Result<()> {
         clips: Rc::default(),
         cleared: Cell::new(focus::clipboard_cleared()),
         typing: RefCell::default(),
+        spaces: Rc::new(Spaces::load()),
+        opening: RefCell::default(),
         level: RefCell::default(),
         snip: RefCell::default(),
         desktops: RefCell::default(),
@@ -489,6 +498,9 @@ pub fn run(config: Config, mode: RunMode, pipe: &str) -> anyhow::Result<()> {
         app.devices.replace(Some(sounds::Devices::listen(hwnd)));
         hotkeys::register(hwnd);
         actions::hide_minimized(hwnd, &app.windows.borrow());
+        genie::start();
+        let bars = Rc::downgrade(&app);
+        genie::set_finder(move |window| bars.upgrade()?.place_of(window));
         // Left behind by a bar that ended without a word.
         if let Err(error) = rs_ipc::desktops::restore() {
             tracing::warn!(%error, "could not look for hidden windows");
@@ -680,6 +692,7 @@ impl App {
                         self.clips.forget();
                     }
                 }
+                SPACE_TIMER => self.go_on_opening(hwnd),
                 TYPE_TIMER => {
                     stop_timer(hwnd, TYPE_TIMER);
                     match self.typing.take() {
@@ -707,6 +720,9 @@ impl App {
                 }
                 _ => return None,
             },
+            _ if msg == self.shell_hook && w.0 as u32 == HSHELL_GETMINRECT => {
+                return Some(self.answer_place(l));
+            }
             _ if msg == self.shell_hook => self.on_shell_hook(w.0 as u32, l.0),
             _ if msg == self.taskbar_created
                 && self.mode == RunMode::DryRun
@@ -816,6 +832,7 @@ impl App {
             centered: self.centered.get(),
             search: config.bar.show_search,
             widgets: config.bar.show_widgets && host::is_there(),
+            spaces: config.bar.spaces,
             launcher_open: self.launcher_open.get(),
             panel: self.flyout.borrow().as_ref().map(|flyout| flyout.panel),
             slots,
@@ -931,6 +948,28 @@ impl App {
             battery: status::battery(),
             language: status::language(self.last_window.get()),
         });
+    }
+
+    /// Windows asks where a window goes when it is minimized, to let it shrink into its button.
+    fn answer_place(&self, l: LPARAM) -> LRESULT {
+        if l.0 == 0 {
+            return LRESULT(0);
+        }
+        // SAFETY: with this event `l` points to a SHELLHOOKINFO that Windows has copied into this
+        // process and reads again after the answer.
+        let info = unsafe { &mut *(l.0 as *mut SHELLHOOKINFO) };
+        let Some((place, _)) = self.place_of(info.hwnd) else { return LRESULT(0) };
+        info.rc = place;
+        // It does not use the answer without explorer.exe.
+        genie::went_down(info.hwnd);
+        LRESULT(1)
+    }
+
+    /// Where the button of a window is, on the screen of the window if there is a bar.
+    fn place_of(&self, window: HWND) -> Option<(RECT, Edge)> {
+        // Windows may ask at any time, also while the bars are made anew.
+        let bars = self.bars.try_borrow().ok()?;
+        bars.iter().find_map(|bar| Some((bar.place_of(window)?, bar.edge())))
     }
 
     fn on_shell_hook(&self, event: u32, l: isize) {
@@ -1377,6 +1416,65 @@ impl App {
                 }
             }
             Act::Media(key) => self.press_media(key),
+            Act::OpenSpace(id) => {
+                self.close_flyout();
+                self.open_space(hwnd, id);
+            }
+            Act::SaveSpace(name) => {
+                let windows = self.open_windows();
+                self.spaces.put(&name, windows.iter().filter_map(spaces::remember).collect());
+                // It comes back with the new one in it.
+                let anchor = self.flyout.borrow().as_ref().map(|flyout| flyout.anchor);
+                if let Some(anchor) = anchor {
+                    self.close_flyout();
+                    self.open_flyout(Panel::Spaces, anchor);
+                }
+            }
+        }
+    }
+
+    /// Every window on this desktop with the program behind it.
+    fn open_windows(&self) -> Vec<Running> {
+        let slots = build_slots(
+            &self.pins.borrow(),
+            self.windows.borrow().iter(),
+            &self.apps.borrow(),
+            &HashSet::new(),
+            HWND::default(),
+            |_| None,
+        );
+        let each = |slot: Slot| {
+            let Slot { key, name, launch, windows, .. } = slot;
+            windows.into_iter().map(move |window| Running {
+                hwnd: window.hwnd.0 as isize,
+                key: key.clone(),
+                launch: launch.clone(),
+                name: name.clone(),
+                title: window.title,
+            })
+        };
+        slots.into_iter().flat_map(each).collect()
+    }
+
+    fn open_space(&self, hwnd: HWND, id: u32) {
+        let Some(space) = self.spaces.get(id) else { return };
+        let (opening, start) = Opening::new(space, &self.open_windows());
+        tracing::info!(id, starts = start.len(), "a space opens");
+        self.opening.replace(Some(opening));
+        actions::share_foreground_right();
+        start.into_iter().for_each(|what| self.launch(what));
+        self.go_on_opening(hwnd);
+    }
+
+    /// Now and every second, until every window of the space is in its place.
+    fn go_on_opening(&self, hwnd: HWND) {
+        let open = self.open_windows();
+        let goes_on = self.opening.borrow_mut().as_mut().is_some_and(|space| space.step(&open));
+        if goes_on {
+            set_timer(hwnd, SPACE_TIMER, SPACE_INTERVAL);
+        } else {
+            stop_timer(hwnd, SPACE_TIMER);
+            self.opening.take();
         }
     }
 
@@ -1817,6 +1915,15 @@ impl App {
                 let size = (Layouts::WIDTH, Layouts::HEIGHT);
                 Box::new(ViewWindow::create(&options(size), Rc::new(Layouts(owner)))?)
             }
+            Panel::Spaces => {
+                if !self.config.borrow().bar.spaces {
+                    return Ok(None);
+                }
+                let count = self.open_windows().len();
+                let card = SpacesCard::new(owner, Rc::clone(&self.spaces), count);
+                let size = (SpacesCard::WIDTH, card.height());
+                Box::new(ViewWindow::create(&options(size), Rc::new(card))?)
+            }
         };
         Ok(Some(Flyout { panel, anchor, card, sound: kept_sound, quick: kept_quick }))
     }
@@ -1835,7 +1942,7 @@ impl App {
         let edge = self.status_anchor()?;
         Some(match panel {
             // In the middle, near what is being written.
-            Panel::Clips | Panel::Emoji | Panel::Layouts => {
+            Panel::Clips | Panel::Emoji | Panel::Layouts | Panel::Spaces => {
                 let bar = self.bars().first()?.rect();
                 let middle = POINT { x: (bar.left + bar.right) / 2, y: (bar.top + bar.bottom) / 2 };
                 self.at_edge(middle, bar)
@@ -1992,12 +2099,22 @@ impl App {
         const LEAVE: u32 = 10;
         const WIDGETS: u32 = 11;
         const SWITCH: u32 = 12;
+        const SPACES: u32 = 13;
+        const FEATURES: u32 = 14;
         const EDGES: u32 = 20;
+        const SPACE: u32 = 100;
         let bar = self.config.borrow().bar.clone();
         let floating = bar.style == BarStyle::Floating;
+        let mut spaces: Vec<Item> =
+            self.spaces.names().into_iter().map(|(id, name)| Item::new(SPACE + id, name)).collect();
+        if !spaces.is_empty() {
+            spaces.push(Item::separator());
+        }
+        spaces.push(Item::new(SPACES, "Save and change...").hint("Win+Y"));
         let items = vec![
             Item::new(TASKS, "Task Manager").glyph('\u{E9D9}').hint("Win+Esc"),
             Item::new(DESKTOP, "Show desktop").glyph('\u{E8FC}'),
+            Item::submenu("Spaces", spaces).glyph('\u{F246}').enabled(bar.spaces),
             Item::separator(),
             Item::submenu(
                 "Style",
@@ -2023,6 +2140,7 @@ impl App {
             Item::new(SECONDS, "Seconds in the clock").checked(bar.show_seconds),
             Item::separator(),
             Item::new(EDIT, "Taskbar settings").glyph('\u{E713}'),
+            Item::new(FEATURES, "All WinnyRust settings").glyph('\u{E777}'),
             Item::new(RELOAD, "Reload settings").glyph('\u{E72C}'),
             Item::separator(),
             // Beside explorer.exe this only makes sense as the way back.
@@ -2046,7 +2164,10 @@ impl App {
         let saved = match choice {
             Some(TASKS) => return self.launch(shell::task_manager()),
             Some(DESKTOP) => return self.show_desktop(),
+            Some(SPACES) => return self.open_flyout(Panel::Spaces, anchor),
+            Some(id) if id > SPACE => return self.open_space(hwnd, id - SPACE),
             Some(EDIT) => return self.launch("ms-settings:taskbar".into()),
+            Some(FEATURES) => return self.launch("ms-settings:winnyrust".into()),
             Some(RELOAD) => return self.reload(hwnd),
             Some(SWITCH) => return self.launch(shell::SWITCH.into()),
             Some(LEAVE) => return self.send(Request::Panic(PanicReason::UserRequest)),

@@ -14,6 +14,8 @@ rs-ipc.workspace = true
 rs-system.workspace = true
 rs-ui = { workspace = true, features = ["kit"] }
 anyhow.workspace = true
+postcard.workspace = true
+serde.workspace = true
 tracing.workspace = true
 windows-core.workspace = true
 

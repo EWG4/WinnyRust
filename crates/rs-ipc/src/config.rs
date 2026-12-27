@@ -73,6 +73,8 @@ pub struct UiConfig {
     pub opacity: Option<u32>,
     /// Percent, 0 to 200.
     pub roundness: Option<u32>,
+    /// How windows are minimized, and app folders open.
+    pub movement: Movement,
 }
 
 impl UiConfig {
@@ -97,6 +99,26 @@ impl Design {
             Self::Glass => "glass",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Movement {
+    /// Pours into the button or the icon.
+    #[default]
+    Flow,
+    /// Becomes smaller and fades on the way there, as in Windows.
+    Shrink,
+    Off,
+}
+
+impl Movement {
+    /// With how it is written in the file, and how people read it.
+    pub const ALL: [(Self, &'static str, &'static str); 3] = [
+        (Self::Flow, "flow", "Flow"),
+        (Self::Shrink, "shrink", "Shrink"),
+        (Self::Off, "off", "Off"),
+    ];
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -219,6 +241,10 @@ pub struct DesktopConfig {
     pub slideshow: Option<PathBuf>,
     pub slideshow_minutes: u32,
     pub slideshow_shuffle: bool,
+    /// One icon dropped onto another puts both into a folder, as on a phone.
+    pub app_folders: bool,
+    /// A place for files at the edge of the screen, while something is dragged.
+    pub shelf: bool,
 }
 
 impl Default for DesktopConfig {
@@ -229,6 +255,8 @@ impl Default for DesktopConfig {
             slideshow: None,
             slideshow_minutes: 30,
             slideshow_shuffle: false,
+            app_folders: true,
+            shelf: true,
         }
     }
 }
@@ -380,6 +408,8 @@ pub struct BarConfig {
     pub show_search: bool,
     /// Opens the board with weather, tasks and news.
     pub show_widgets: bool,
+    /// A button, Win+Y and a menu for what is open and where.
+    pub spaces: bool,
     /// The bell next to the clock.
     pub show_bell: bool,
     /// Programs that want attention light up.
@@ -428,6 +458,7 @@ impl Default for BarConfig {
             autohide: false,
             show_search: true,
             show_widgets: true,
+            spaces: true,
             show_bell: true,
             show_flashing: true,
             indicator: Indicator::Bar,

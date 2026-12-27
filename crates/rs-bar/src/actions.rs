@@ -35,6 +35,7 @@ use windows::{
 
 use crate::{
     bar::Slot,
+    genie,
     jump::{self, Entry, Jumps},
     monitors::{self, Monitor},
     windows_list::{WindowInfo, process_id},
@@ -54,14 +55,28 @@ pub fn toggle(hwnd: HWND) {
     unsafe {
         let minimized = IsIconic(hwnd).as_bool();
         if hwnd == active_window() && !minimized {
-            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
+            minimize(hwnd);
         } else {
             activate(hwnd, minimized);
         }
     }
 }
 
+fn minimize(hwnd: HWND) {
+    genie::before_down(hwnd);
+    // SAFETY: the handle is passed by value and may be stale.
+    let _ = unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
+}
+
 fn activate(hwnd: HWND, minimized: bool) {
+    if !minimized {
+        return bring_up(hwnd, false);
+    }
+    let handle = hwnd.0 as isize;
+    genie::up(hwnd, move || bring_up(HWND(handle as *mut _), true));
+}
+
+fn bring_up(hwnd: HWND, minimized: bool) {
     // SAFETY: as in `toggle`. Windows lets the process that received the last input event
     // change the foreground window. A click on the bar makes that us, so no tricks such as
     // AttachThreadInput or synthetic key presses are needed.
@@ -383,7 +398,7 @@ fn run_item(hwnd: HWND, pid: u32, action: u32) -> windows::core::Result<()> {
     unsafe {
         match action {
             RESTORE => activate(hwnd, true),
-            MINIMIZE => _ = ShowWindowAsync(hwnd, SW_MINIMIZE),
+            MINIMIZE => minimize(hwnd),
             MAXIMIZE => _ = ShowWindowAsync(hwnd, SW_MAXIMIZE),
             MOVE => move_to_next_monitor(hwnd),
             CLOSE => close(hwnd)?,
@@ -495,7 +510,7 @@ pub fn snap(to: Snap) {
             (_, Some(place)) => put(hwnd, place),
             (Snap::Up, _) => _ = ShowWindowAsync(hwnd, SW_MAXIMIZE),
             (Snap::Down, _) if maximized => _ = ShowWindowAsync(hwnd, SW_RESTORE),
-            (Snap::Down, _) => _ = ShowWindowAsync(hwnd, SW_MINIMIZE),
+            (Snap::Down, _) => minimize(hwnd),
             (Snap::Left | Snap::Right, _) => put(hwnd, half(monitor.work, to == Snap::Left)),
         }
     }

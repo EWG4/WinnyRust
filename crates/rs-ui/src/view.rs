@@ -26,21 +26,23 @@ use windows::Win32::{
         WindowsAndMessaging::{
             ChangeWindowMessageFilterEx, DestroyWindow, GetClientRect, GetMessageTime,
             GetWindowRect, HTTRANSPARENT, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, MSGFLT_ALLOW,
-            PostMessageW, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SetTimer, SetWindowPos, WHEEL_DELTA, WINDOW_EX_STYLE, WINDOW_STYLE,
-            WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-            WM_EXITSIZEMOVE, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-            WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-            WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
-            WM_SIZE, WM_TIMER, WM_XBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_POPUP,
+            PostMessageW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, WHEEL_DELTA, WINDOW_EX_STYLE,
+            WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+            WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP,
+            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+            WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
+            WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_XBUTTONUP, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
 };
+use windows::core::w;
 
 use crate::{
     backdrop::{self, Backdrop},
     canvas::Canvas,
+    flow::Picture,
     frame,
     glass::{self, Edge},
     liquid,
@@ -407,6 +409,12 @@ impl<V: View> ViewWindow<V> {
         }
     }
 
+    /// The window as it is now, for [`crate::flow`].
+    pub fn picture(&self) -> windows::core::Result<Picture> {
+        let (width, _, pixels) = self.snapshot()?;
+        Ok(Picture { place: grow(content_rect(self.hwnd()), self.margin()), width, pixels })
+    }
+
     /// The pixels of a frame as premultiplied `0xAARRGGBB`, for tests and pictures.
     pub fn snapshot(&self) -> windows::core::Result<(usize, usize, Vec<u32>)> {
         self.host.frame(self.hwnd())?;
@@ -477,6 +485,12 @@ fn zoom_into(to: &mut [u32], from: &[u32], width: usize, zoom: f32, pivot: (f32,
             *pixel = mix(upper, lower, fy);
         }
     }
+}
+
+/// From the bar, which hears of every new window, to the desktop: somebody drags something.
+pub fn drag_message() -> u32 {
+    // SAFETY: a static string that ends with NUL.
+    unsafe { RegisterWindowMessageW(w!("rs-shell drag began")) }
 }
 
 /// Sent by [`fade`].
