@@ -59,6 +59,22 @@ pub fn look(entry: &Entry, page: u32) -> Facts {
     Facts { path: entry.path.clone(), rows, text, page }
 }
 
+/// Only what the file says about itself, for a quick look. Files that are still in a cloud are left
+/// there: reading one would fetch it.
+pub fn brief(entry: &Entry) -> Vec<(String, String)> {
+    use std::os::windows::fs::MetadataExt;
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const RECALL_ON_READ: u32 = 0x40_0000;
+    if entry.is_dir || entry.is_shell {
+        return Vec::new();
+    }
+    let is_here = std::fs::symlink_metadata(&entry.path).is_ok_and(|metadata| {
+        metadata.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_READ) == 0
+    });
+    if is_here { properties(&entry.path).unwrap_or_default() } else { Vec::new() }
+}
+
 fn properties(path: &Path) -> Result<Vec<(String, String)>> {
     let wanted = [
         (w!("System.Image.Dimensions"), "Dimensions"),

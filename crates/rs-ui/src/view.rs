@@ -143,6 +143,10 @@ struct Host<V: View> {
     opening: Cell<Opening>,
     /// Somebody drags the window or one of its edges.
     dragged: Cell<bool>,
+    /// Keeps the picture that is on the screen, whatever changes.
+    frozen: Cell<bool>,
+    /// Whether there is one.
+    is_painted: Cell<bool>,
     takes_focus: bool,
     pointer: Cell<Option<Position>>,
     hovered: RefCell<Option<V::Id>>,
@@ -307,6 +311,8 @@ impl<V: View> ViewWindow<V> {
             clock: Cell::new(None),
             opening: Cell::new(Opening::DONE),
             dragged: Cell::new(false),
+            frozen: Cell::new(false),
+            is_painted: Cell::new(false),
             takes_focus: !options.ex_style.contains(WS_EX_NOACTIVATE),
             pointer: Cell::new(None),
             hovered: RefCell::default(),
@@ -390,6 +396,27 @@ impl<V: View> ViewWindow<V> {
         }
     }
 
+    /// While frozen, the window can be moved without being drawn: Windows moves the finished picture.
+    /// Afterwards it is drawn with everything that has changed.
+    pub fn freeze(&self, on: bool) {
+        if self.host.frozen.replace(on) && !on {
+            self.repaint();
+        }
+    }
+
+    /// Draws at once instead of with the next message.
+    pub fn draw_now(&self) {
+        let hwnd = self.hwnd();
+        if let Err(error) = self.host.frame(hwnd).and_then(|()| self.host.present(hwnd)) {
+            tracing::error!(%error, "painting failed");
+        }
+    }
+
+    /// Moves the picture as it is.
+    pub fn move_to(&self, rect: RECT) {
+        self.set_pos(Some(HWND_TOPMOST), grow(rect, margin_of(self.hwnd())), 0);
+    }
+
     pub fn place(&self, rect: RECT) {
         let rect = grow(rect, margin_of(self.hwnd()));
         self.set_pos(Some(HWND_TOPMOST), rect, 0);
@@ -422,6 +449,11 @@ impl<V: View> ViewWindow<V> {
         let Some(surface) = surface.as_mut() else { return Ok((0, 0, Vec::new())) };
         let (width, height) = surface.size();
         Ok((width, height, surface.pixels().to_vec()))
+    }
+
+    /// What reacts to the mouse at a point, as in the last frame.
+    pub fn under(&self, at: Position) -> Option<V::Id> {
+        self.host.under(at)
     }
 }
 
@@ -595,6 +627,9 @@ impl<V: View> Host<V> {
 
     /// Draws the content. Nothing is on the screen yet.
     fn frame(&self, hwnd: HWND) -> windows::core::Result<()> {
+        if self.frozen.get() && self.is_painted.get() {
+            return Ok(());
+        }
         let mut client = RECT::default();
         let mut corner = POINT::default();
         // SAFETY: valid out-pointers, and `hwnd` is our live window.
@@ -740,6 +775,7 @@ impl<V: View> Host<V> {
         let Opening { value, from_top, .. } = self.opening.get();
         if value == 1.0 {
             let result = surface.show(hwnd, at, 255);
+            self.is_painted.set(result.is_ok());
             if self.edge == Edge::Clear && self.clock.get().is_none() {
                 // Windows keeps what is on the screen, so between two changes nobody needs it.
                 *whole = None;
@@ -1034,12 +1070,14 @@ mod tests {
     struct Probe {
         clicks: RefCell<Vec<(u32, Button)>>,
         doubles: Cell<u32>,
+        drawn: Cell<u32>,
     }
 
     impl View for Probe {
         type Id = u32;
 
         fn draw(&self, painter: &mut Painter<'_, u32>) {
+            self.drawn.set(self.drawn.get() + 1);
             painter.button(rect(0.0, 0.0, 50.0, 40.0), 4.0, 1);
             painter.button(rect(50.0, 0.0, 50.0, 40.0), 4.0, 2);
         }
@@ -1052,6 +1090,24 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn a_frozen_window_moves_without_being_drawn() {
+        let area = RECT { left: 0, top: 0, right: 200, bottom: 80 };
+        let options = ViewOptions::popup("rs-ui-test-frozen", area, 1.0);
+        let window = ViewWindow::create(&options, Rc::new(Probe::default())).unwrap();
+        let drawn = || window.view().drawn.get();
+        // Without a picture there is nothing to keep.
+        window.freeze(true);
+        window.draw_now();
+        assert_eq!(drawn(), 1);
+        window.move_to(RECT { top: 40, bottom: 120, ..area });
+        window.draw_now();
+        assert_eq!(drawn(), 1, "Windows moves the picture");
+        window.freeze(false);
+        window.draw_now();
+        assert_eq!(drawn(), 2);
     }
 
     /// Real window, real messages: pressing a button changes the mouse capture, which re-enters

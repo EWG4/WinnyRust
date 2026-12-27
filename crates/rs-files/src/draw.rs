@@ -103,6 +103,7 @@ impl Files {
         }
         self.draw_status(p, &layout);
         self.draw_transfers(p, &layout);
+        self.draw_tip(p);
     }
 
     fn draw_title_bar(&self, p: &mut Painter<'_, Id>) {
@@ -713,7 +714,11 @@ impl Files {
                     let size = size_text(entry.size);
                     p.label(cell, &size, theme::CAPTION, muted, Align::Right);
                 }
-                Column::Size => {}
+                Column::Size => {
+                    if let Some(size) = self.folder_size(entry) {
+                        p.label(cell, &size_text(size), theme::CAPTION, muted, Align::Right);
+                    }
+                }
             }
         }
     }
@@ -739,8 +744,9 @@ impl Files {
         }
         let text = tile.skip_left(64.0).skip_right(8.0);
         let kind = self.kind(entry);
-        let has_size = !entry.is_dir && entry.size > 0;
-        let lines = usize::from(!kind.is_empty()) + usize::from(has_size);
+        let size = if entry.is_dir { self.folder_size(entry) } else { Some(entry.size) };
+        let size = size.filter(|size| *size > 0);
+        let lines = usize::from(!kind.is_empty()) + usize::from(size.is_some());
         let top = tile.center().1 - (18.0 + 15.0 * lines as f32) / 2.0;
         let name = Rect { y: top, h: 18.0, ..text };
         self.draw_name(p, entry, name, theme::text().alpha(opacity), Align::Left, 1);
@@ -750,8 +756,8 @@ impl Files {
             p.label(line, &kind, theme::SMALL, muted, Align::Left);
             line = line.offset(0.0, 15.0);
         }
-        if has_size {
-            p.label(line, &size_text(entry.size), theme::SMALL, muted, Align::Left);
+        if let Some(size) = size {
+            p.label(line, &size_text(size), theme::SMALL, muted, Align::Left);
         }
     }
 
@@ -1015,7 +1021,7 @@ impl Files {
         }
     }
 
-    fn entry_icon(&self, entry: &Entry, size: u32, preview: bool) -> Option<Icon> {
+    pub fn entry_icon(&self, entry: &Entry, size: u32, preview: bool) -> Option<Icon> {
         if preview {
             let key = format!("pre|{size}|{}|{}", entry.modified, entry.path.display());
             return self.icon(&key, &entry.path, size, true);

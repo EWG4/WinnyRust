@@ -146,6 +146,19 @@ fn pictures() {
 }
 
 #[test]
+fn charts_keep_their_time() {
+    let ago = |time| Instant::now() - Duration::from_millis(time);
+    assert_eq!(super::steps_between(ago(1010), 1000), 1);
+    assert_eq!(super::steps_between(ago(5020), 1000), 5, "behind a game");
+    assert_eq!(super::steps_between(ago(120), 1000), 1, "asked for by hand");
+    assert_eq!(super::steps_between(ago(9000), 0), 1, "paused");
+    // A window that is not on the screen is still measured for, only less often.
+    let (_, window) = window((900, 600));
+    assert_eq!(super::pace(window.hwnd(), 1000), 5000);
+    assert_eq!(super::pace(window.hwnd(), 0), 0);
+}
+
+#[test]
 #[ignore = "a measurement"]
 fn frame_times() {
     let (tasks, window) = window((1240, 780));

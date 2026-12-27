@@ -58,7 +58,7 @@ const FIRST_LOOK: u32 = 30 * 1000;
 const LOOK_INTERVAL: u32 = 2 * 60 * 60 * 1000;
 const EXPLORER_TIMER: usize = 3;
 /// Windows starts explorer.exe again when it crashes. It gets this long, in milliseconds.
-const EXPLORER_GRACE: u32 = 5000;
+const EXPLORER_GRACE: u32 = 3000;
 const WINDOWS_KEY_TIMER: usize = 2;
 /// Only while the Windows key is held.
 const WINDOWS_KEY_INTERVAL: u32 = 15;
@@ -134,6 +134,9 @@ pub fn run(mode: RunMode, autorun: bool) -> anyhow::Result<()> {
     }
     let shared = Arc::new(Shared::new(mode).context("could not create the job object")?);
 
+    if mode == RunMode::Shell {
+        warm_up();
+    }
     // Before anything that could go wrong, so there is always a way out.
     start_panic_hotkey(Arc::clone(&shared))?;
 
@@ -217,6 +220,24 @@ pub fn run(mode: RunMode, autorun: bool) -> anyhow::Result<()> {
 
     run_message_loop().context("the message loop failed")?;
     Ok(())
+}
+
+/// Virus scanners look at a program when it is opened for the first time after a start, one after the
+/// other. Opened here, all are looked at while the first one starts already. The last ones are those
+/// that somebody wants soon.
+fn warm_up() {
+    let folder = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
+    let Some(folder) = folder else { return };
+    for (name, wait) in [("rs-bar.exe", 0), ("rs-launcher.exe", 1500), ("rs-files.exe", 2500)] {
+        let program = folder.join(name);
+        let read = move || {
+            std::thread::sleep(Duration::from_millis(wait));
+            drop(std::fs::read(program));
+        };
+        if let Err(error) = std::thread::Builder::new().name("warm-up".into()).spawn(read) {
+            tracing::warn!(%error, "could not start a thread");
+        }
+    }
 }
 
 fn register_launcher_hotkeys(hwnd: HWND, mode: RunMode) {

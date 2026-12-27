@@ -36,6 +36,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             FindWindowExW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+            WM_USER,
         },
     },
     core::{PCWSTR, PWSTR, w},
@@ -63,13 +64,17 @@ fn wait(most: Duration, until: impl Fn() -> bool) -> bool {
 /// Another process of this program, which outlives this one.
 pub fn start(argument: &str, borrowed: bool) -> anyhow::Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
-    command.arg(argument).creation_flags(CREATE_BREAKAWAY_FROM_JOB.0);
+    command.arg(argument);
     if borrowed {
         command.env(shell::BORROWED, "1");
     } else {
         command.env_remove(shell::BORROWED);
     }
-    command.spawn().with_context(|| format!("could not start rs-shell-boot {argument}"))?;
+    let started = command.creation_flags(CREATE_BREAKAWAY_FROM_JOB.0).spawn();
+    // The job of whoever started us may keep everything inside. That is better than no desktop.
+    started
+        .or_else(|_| command.creation_flags(0).spawn())
+        .with_context(|| format!("could not start rs-shell-boot {argument}"))?;
     Ok(())
 }
 
@@ -115,6 +120,16 @@ pub fn borrow(what: Option<&str>) -> anyhow::Result<()> {
     result.with_context(|| format!("could not open {what}"))
 }
 
+/// rs-shell takes the place of explorer.exe in the middle of a session.
+pub fn take_place() -> anyhow::Result<()> {
+    let is_there =
+        client::request(&pipe_name(RunMode::Shell)?, &Request::GetStatus, Duration::from_secs(2));
+    if is_there.is_ok() {
+        return Ok(()); // it has it already
+    }
+    come_back()
+}
+
 /// rs-shell becomes the shell again.
 pub fn come_back() -> anyhow::Result<()> {
     let stop = Request::Panic(PanicReason::UserRequest);
@@ -125,7 +140,13 @@ pub fn come_back() -> anyhow::Result<()> {
     }
     if explorer_is_shell() {
         close_hosted_windows();
-        let result = end_explorer();
+        // The way that its own menu has, which takes a moment. The one of installers takes seconds.
+        ask_to_exit();
+        let result = if wait(Duration::from_secs(3), || !explorer_is_shell()) {
+            Ok(())
+        } else {
+            end_explorer()
+        };
         if !wait(STOP, || !explorer_is_shell()) {
             alert("Windows Explorer did not close, so it stays. Try again, or sign out.");
             start("--dry-run", true)?;
@@ -186,13 +207,27 @@ fn close_hosted_windows() {
         // SAFETY: posting takes no pointers.
         let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
-    if !wait(Duration::from_secs(4), || hosted_windows().is_empty()) {
+    if !wait(Duration::from_millis(1500), || hosted_windows().is_empty()) {
         tracing::warn!("an app that needs explorer.exe did not close");
     }
 }
 
 fn check(code: WIN32_ERROR) -> windows::core::Result<()> {
     if code == ERROR_SUCCESS { Ok(()) } else { Err(code.to_hresult().into()) }
+}
+
+/// What "Exit Explorer" does, in the menu that opens with Ctrl+Shift and a right click on the
+/// taskbar. Windows does not start it again then.
+fn ask_to_exit() {
+    const EXIT: u32 = WM_USER + 436;
+    // SAFETY: static strings, and posting takes no pointers.
+    let asked = unsafe {
+        FindWindowExW(None, None, w!("Shell_TrayWnd"), PCWSTR::null())
+            .and_then(|bar| PostMessageW(Some(bar), EXIT, WPARAM(0), LPARAM(0)))
+    };
+    if let Err(error) = asked {
+        tracing::info!(%error, "the taskbar of Windows cannot be asked");
+    }
 }
 
 /// Asks every explorer.exe of this session to close, the way installers do.

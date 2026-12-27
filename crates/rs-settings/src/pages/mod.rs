@@ -51,6 +51,9 @@ pub fn build(place: &Place) -> Sheet {
     let item = place.item.as_str();
     match place.page {
         Page::System => system::rows().into(),
+        Page::Desktop => update::desktop_rows().into(),
+        Page::Files => update::file_rows().into(),
+        Page::SolarSystem => orbit::rows().into(),
         Page::Display => display::rows().into(),
         Page::NightLight => display::night_rows().into(),
         Page::AdvancedDisplay => display::advanced_rows().into(),

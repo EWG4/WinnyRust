@@ -22,13 +22,14 @@ use windows::{
                 Thread32Next,
             },
             Threading::{
-                ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetProcessAffinityMask,
-                HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
-                OpenProcessToken, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS,
-                PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_INFORMATION,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE,
-                PROCESS_VM_READ, ProcessPowerThrottling, REALTIME_PRIORITY_CLASS, SetPriorityClass,
+                ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess,
+                GetProcessAffinityMask, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+                NORMAL_PRIORITY_CLASS, OpenProcess, OpenProcessToken, PROCESS_ACCESS_RIGHTS,
+                PROCESS_CREATION_FLAGS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+                PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SET_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
+                ProcessPowerThrottling, REALTIME_PRIORITY_CLASS, SetPriorityClass,
                 SetProcessAffinityMask, SetProcessInformation, TerminateProcess,
             },
         },
@@ -72,6 +73,25 @@ pub fn set_priority(pid: u32, class: PROCESS_CREATION_FLAGS) -> Result<()> {
     let process = open(pid, PROCESS_SET_INFORMATION)?;
     // SAFETY: the handle is open.
     unsafe { SetPriorityClass(process.0, class) }
+}
+
+/// Makes room for the program the user works with, such as a game. Not the lowest priority: with that
+/// one, nothing would be measured while a game keeps the whole processor busy.
+pub fn step_back(on: bool) -> Result<()> {
+    let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: if on { speed } else { 0 },
+        StateMask: if on { speed } else { 0 },
+    };
+    let class = if on { BELOW_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
+    // SAFETY: the handle of the own process is always valid; pointer and size describe `state`.
+    unsafe {
+        let own = GetCurrentProcess();
+        SetPriorityClass(own, class)?;
+        let size = size_of_val(&state) as u32;
+        SetProcessInformation(own, ProcessPowerThrottling, (&raw const state).cast(), size)
+    }
 }
 
 /// Slower and quieter: the slowest priority, and cores that save energy.

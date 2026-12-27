@@ -1,13 +1,30 @@
 //! The page with the solar system.
 
-use rs_ipc::config::{self, OrbitConfig, StartView};
+use rs_ipc::config::{self, Config, OrbitConfig, StartView};
 use rs_system::zones::ZONES;
 
 use crate::{model::Row, sys};
 
-pub fn open() -> Row {
-    let row = Row::new('\u{E708}', "Solar system")
-        .group("Solar system")
+pub fn rows() -> Vec<Row> {
+    let config = Config::load().unwrap_or_default().orbit;
+    let mut rows = vec![enabled(&config)];
+    // Nothing else counts while it is off.
+    if config.enabled {
+        rows.extend([
+            open(),
+            start(&config),
+            shortcut(&config),
+            after(&config),
+            lock(&config),
+            online(&config),
+            place(&config),
+        ]);
+    }
+    rows
+}
+
+fn open() -> Row {
+    let row = Row::new('\u{E708}', "Open it now")
         .about("A quiet page for a computer that rests: planets, the clock and who has written");
     match rs_ui::shell::solar_system() {
         Some(program) => row.open(&program, ""),
@@ -15,7 +32,15 @@ pub fn open() -> Row {
     }
 }
 
-pub fn start(config: &OrbitConfig) -> Row {
+fn enabled(config: &OrbitConfig) -> Row {
+    Row::new('\u{E7E8}', "Solar system")
+        .about(
+            "Off: no shortcut, no entry in the menu of the desktop, and it never opens by itself",
+        )
+        .switch(config.enabled, |on| sys::set_own("orbit", "enabled", on))
+}
+
+fn start(config: &OrbitConfig) -> Row {
     let views = [(StartView::System, "system"), (StartView::Earth, "earth")];
     let now = views.iter().position(|(view, _)| *view == config.start);
     Row::new('\u{E7B5}', "Opens with")
@@ -25,7 +50,7 @@ pub fn start(config: &OrbitConfig) -> Row {
         })
 }
 
-pub fn shortcut(config: &OrbitConfig) -> Row {
+fn shortcut(config: &OrbitConfig) -> Row {
     Row::new('\u{E765}', "Shortcut")
         .about("Win+Shift+E opens and closes it")
         .switch(config.shortcut, |on| sys::set_own("orbit", "shortcut", on))
@@ -42,7 +67,7 @@ const MINUTES: [(u32, &str); 8] = [
     (60, "After 1 hour"),
 ];
 
-pub fn after(config: &OrbitConfig) -> Row {
+fn after(config: &OrbitConfig) -> Row {
     let now = MINUTES.iter().position(|(minutes, _)| *minutes == config.after_minutes);
     Row::new('\u{E823}', "Open by itself")
         .about("When nobody uses the computer. Not while a film or a game is on")
@@ -51,13 +76,13 @@ pub fn after(config: &OrbitConfig) -> Row {
         })
 }
 
-pub fn lock(config: &OrbitConfig) -> Row {
+fn lock(config: &OrbitConfig) -> Row {
     Row::new('\u{E72E}', "Lock when leaving")
         .about("Whoever comes back has to sign in")
         .switch(config.lock, |on| sys::set_own("orbit", "lock", on))
 }
 
-pub fn online(config: &OrbitConfig) -> Row {
+fn online(config: &OrbitConfig) -> Row {
     Row::new('\u{E774}', "Weather, space station and real clouds")
         .about(
             "Asks open-meteo.com, which gets your place, rounded to 10 km, celestrak.org and NASA",
@@ -77,7 +102,7 @@ fn cities() -> Vec<(&'static str, f64, f64)> {
     cities
 }
 
-pub fn place(config: &OrbitConfig) -> Row {
+fn place(config: &OrbitConfig) -> Row {
     let cities = cities();
     let mut names = vec!["From the time zone".to_owned()];
     names.extend(cities.iter().map(|(city, ..)| (*city).to_owned()));

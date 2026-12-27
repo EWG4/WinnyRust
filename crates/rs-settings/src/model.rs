@@ -398,6 +398,9 @@ pub enum Page {
     Insider,
     /// This program itself.
     WinnyRust,
+    Desktop,
+    Files,
+    SolarSystem,
 }
 
 pub struct About {
@@ -427,7 +430,7 @@ const fn about(
 }
 
 #[rustfmt::skip]
-pub const PAGES: [About; 115] = [
+pub const PAGES: [About; 118] = [
     about(Page::System, "System", '\u{E770}', None, "home"),
     about(Page::Display, "Display", '\u{E7F4}', Some(Page::System), "screen resolution scale monitor hdr brightness easeofaccess-display-brightness"),
     about(Page::NightLight, "Night light", '\u{F08C}', Some(Page::Display), "nightlight blue light warm"),
@@ -456,7 +459,10 @@ pub const PAGES: [About; 115] = [
     about(Page::Features, "Optional features", '\u{E74C}', Some(Page::System), "optionalfeatures windows features"),
     about(Page::Developers, "Advanced", '\u{EC7A}', Some(Page::System), "developers developer mode long paths sudo powershell terminal"),
     about(Page::About, "About", '\u{E946}', Some(Page::System), "device specifications name version edition rename"),
-    about(Page::WinnyRust, "WinnyRust", '\u{E777}', None, "winnyrust rs-shell check for updates version github app folders shelf spaces movement animation minimize flow shrink features auto startup start with windows autostart sign in"),
+    about(Page::WinnyRust, "WinnyRust", '\u{E777}', None, "winnyrust rs-shell check for updates version github movement animation minimize flow shrink features auto startup start with windows autostart sign in own"),
+    about(Page::Desktop, "Desktop", '\u{E7F4}', Some(Page::WinnyRust), "app folders shelf icons arrange wallpaper"),
+    about(Page::Files, "Files", '\u{E8B7}', Some(Page::WinnyRust), "files file explorer hidden extensions folder sizes winrar 7-zip menu preview thumbnails hover info"),
+    about(Page::SolarSystem, "Solar system", '\u{E708}', Some(Page::WinnyRust), "solar system orbit planets earth 3d space station screen saver idle"),
     about(Page::Devices, "Bluetooth & devices", '\u{E702}', None, "connecteddevices pair"),
     about(Page::Bluetooth, "Devices", '\u{E702}', Some(Page::Devices), "bluetooth headphones paired connected"),
     about(Page::Printers, "Printers & scanners", '\u{E749}', Some(Page::Devices), "printer scanner default print"),

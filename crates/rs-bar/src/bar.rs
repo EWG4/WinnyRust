@@ -401,9 +401,13 @@ impl Bar {
     /// Starts to slide away, or back. [`Self::step`] does the rest.
     pub fn slide(&self, away: bool) {
         self.slide.set((self.slide.get().0, f32::from(away)));
-        if !away {
-            self.window.view().away.set(false);
+        if self.window.view().away.replace(false) {
+            // Nothing is on it yet that could slide in.
+            self.window.freeze(false);
+            self.window.draw_now();
         }
+        // Glass takes long to draw, so on the way the picture stays as it is.
+        self.window.freeze(!self.has_neighbour());
     }
 
     pub fn is_away(&self) -> bool {
@@ -414,7 +418,7 @@ impl Bar {
     pub fn step(&self) -> bool {
         let (now, target) = self.slide.get();
         // Next to another screen it cannot slide out of sight, so it disappears at once.
-        let speed = if self.has_neighbour() { 1.0 } else { 0.34 };
+        let speed = if self.has_neighbour() { 1.0 } else { 0.42 };
         let next = now + (target - now) * speed;
         let done = (target - next).abs() < 0.02;
         let next = if done { target } else { next };
@@ -423,8 +427,13 @@ impl Bar {
         if gone {
             self.window.view().away.set(true);
         }
-        self.window.place(self.slid());
-        if gone {
+        if self.has_neighbour() {
+            self.window.place(self.slid());
+        } else {
+            self.window.move_to(self.slid());
+        }
+        if done {
+            self.window.freeze(false);
             self.window.repaint();
         }
         !done
@@ -1263,6 +1272,9 @@ impl View for Strip {
             }
             p.zone(area, Id::Empty);
         } else {
+            // Between the islands there is nothing to see, but a right click counts there as well.
+            p.fill(area, 0.0, Color(0x0200_0000));
+            p.zone(area, Id::Empty);
             let along = turned(area, self.edge);
             let outside = matches!(self.edge, Edge::Top | Edge::Left);
             let top = if outside { FLOAT_GAP } else { FLOAT_TOP };
@@ -1591,6 +1603,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_right_click_between_the_islands_opens_the_menu() {
+        use rs_ui::view::Input;
+        for edge in Edge::ALL {
+            let window = strip(1600.0, 1.0, BarStyle::Floating, edge);
+            window.snapshot().unwrap();
+            // Far from the middle and the ends, where the islands are.
+            let at = if edge.is_vertical() { (31.0, 330.0) } else { (330.0, 31.0) };
+            assert_eq!(window.under(at), Some(Id::Empty), "{edge:?}");
+            let click = Input::Click { id: Id::Empty, button: Button::Right, at };
+            window.view().input(window.hwnd(), click);
+            let commands = window.view().commands.take();
+            assert!(matches!(commands.as_slice(), [Command::BarMenu(_), ..]), "{edge:?}");
+        }
+    }
+
+    #[test]
+    fn the_programs_move_to_the_left() {
+        let window = strip(1600.0, 1.0, BarStyle::Floating, Edge::Bottom);
+        let start = || {
+            window.snapshot().unwrap();
+            let places = window.view().places.borrow();
+            places.iter().find(|(id, _)| *id == Id::Start).map(|(_, place)| place.x).unwrap()
+        };
+        assert!(start() > 300.0);
+        window.view().model.borrow_mut().centered = false;
+        assert!(start() < 100.0);
     }
 
     #[test]

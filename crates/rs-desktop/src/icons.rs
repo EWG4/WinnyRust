@@ -15,7 +15,7 @@ use rs_files::{
     entry::{self, Column, Entry, Group, Order},
     newfiles::Template,
     ops::{self, Clip, Operation, Undo},
-    shellmenu,
+    others, shellmenu,
     watch::Watch,
     worker::{Answer, Worker},
 };
@@ -148,6 +148,8 @@ pub struct Icons {
     landing: Cell<Option<(Position, Instant)>>,
     /// Whether icons can be put into each other, as on a phone.
     app_folders: Cell<bool>,
+    solar_system: Cell<bool>,
+    other_programs: Cell<bool>,
     groups: RefCell<AppFolders>,
     /// What is in each folder and exists.
     inside: RefCell<HashMap<u32, Vec<Entry>>>,
@@ -280,6 +282,8 @@ impl IconWindow {
         let icons = self.window.view();
         icons.show_extensions.set(config.files.show_extensions);
         icons.app_folders.set(config.desktop.app_folders);
+        icons.solar_system.set(config.orbit.enabled);
+        icons.other_programs.set(config.files.other_programs);
         let left = config.bar.edge == rs_ipc::config::Edge::Right;
         icons.shelf_wanted.set(config.desktop.shelf.then_some(left));
         if !config.desktop.shelf {
@@ -339,6 +343,8 @@ impl Icons {
             away: Cell::new(None),
             landing: Cell::new(None),
             app_folders: Cell::new(true),
+            solar_system: Cell::new(true),
+            other_programs: Cell::new(true),
             groups: RefCell::new(groups),
             inside: RefCell::default(),
             panel: RefCell::default(),
@@ -1138,6 +1144,7 @@ impl Icons {
             (first, selected.len())
         };
         let Some(first) = first else { return };
+        let mut others = None;
         let mut items = vec![Item::new(OPEN, "Open").glyph('\u{E8E5}').hint("Enter")];
         if count == 1 && is_folder(&first) {
             items.extend([
@@ -1174,12 +1181,32 @@ impl Icons {
                     .enabled(is_file && count == 1),
                 Item::new(DELETE, "Delete").glyph('\u{E74D}').hint("Del").enabled(is_file),
                 Item::separator(),
+            ]);
+            if is_file && self.other_programs.get() {
+                let paths = self.files();
+                let folder = paths.first().and_then(|path| path.parent()).map(Path::to_owned);
+                if let Some(folder) = folder {
+                    let (found, more) = others::find(&folder, &paths, OTHERS);
+                    if !more.is_empty() {
+                        items.extend(more);
+                        items.push(Item::separator());
+                    }
+                    others = Some(found);
+                }
+            }
+            items.extend([
                 Item::new(PROPERTIES, "Properties").glyph('\u{E90F}'),
                 Item::new(MORE, "More options").glyph('\u{E712}').enabled(is_file),
             ]);
         }
-        if let Some(choice) = menu::show(items, cursor(), false) {
-            self.command(choice);
+        let Some(choice) = menu::show(items, cursor(), false) else { return };
+        match others.filter(|others| others.knows(choice)) {
+            Some(others) => {
+                if let Err(error) = others.run(self.hwnd.get(), choice) {
+                    tracing::warn!(%error, "another program did not do what it offered");
+                }
+            }
+            None => self.command(choice),
         }
     }
 
@@ -1214,7 +1241,7 @@ impl Icons {
                 .map(|(template, id)| Item::new(id, template.title.clone()).glyph('\u{E8A5}')),
         );
         let can_paste = ops::clipboard().is_some() || ops::shell_on_clipboard();
-        let items = vec![
+        let mut items = vec![
             Item::submenu("View", view).glyph('\u{E8A9}'),
             Item::submenu("Sort by", sort).glyph('\u{E8CB}'),
             Item::new(REFRESH, "Refresh").glyph('\u{E72C}').hint("F5"),
@@ -1234,6 +1261,9 @@ impl Icons {
             Item::new(OPEN_FOLDER, "Open the desktop folder").glyph('\u{E838}'),
             Item::new(MORE, "More options").glyph('\u{E712}'),
         ];
+        if !self.solar_system.get() {
+            items.retain(|item| item.id() != ORBIT);
+        }
         if let Some(choice) = menu::show(items, cursor(), false) {
             self.command(choice);
         }
@@ -1717,6 +1747,8 @@ const DISSOLVE: u32 = 23;
 const APP_FOLDERS: u32 = 24;
 const FEATURES: u32 = 25;
 const ORBIT: u32 = 26;
+/// From here on everything belongs to other programs.
+const OTHERS: u32 = 10_000;
 /// One for each of `Size::ALL`, `SORTS` and the first templates.
 const SIZE: u32 = 30;
 const SORT: u32 = 40;

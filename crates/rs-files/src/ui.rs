@@ -65,6 +65,7 @@ use crate::{
     holders::{self, Held, Kind},
     newfiles::Template,
     ops::{self, Clip, Operation, Undo},
+    others::{self, Others},
     places::{self, Drive, Location, Place},
     shellmenu,
     shellspace::Device,
@@ -172,7 +173,9 @@ impl Side {
 }
 
 mod extra;
+mod sizes;
 mod tear;
+mod tip;
 
 pub use tear::Place as WindowPlace;
 
@@ -204,6 +207,14 @@ pub struct Files {
     pub details: Cell<bool>,
     pub previews: bool,
     pub show_extensions: Cell<bool>,
+    /// Whether a card appears when the pointer rests on a file.
+    hover_info: Cell<bool>,
+    folder_sizes: Cell<bool>,
+    other_programs: bool,
+    sizes: RefCell<sizes::Sizes>,
+    /// Those that are being counted.
+    counting: RefCell<HashSet<PathBuf>>,
+    tip: RefCell<Option<tip::Tip>>,
     show_hidden: Cell<bool>,
     pub focus: Cell<Focus>,
     pub address: Field,
@@ -354,6 +365,12 @@ impl Files {
             details: Cell::new(saved.details),
             previews: config.files.thumbnails,
             show_extensions: Cell::new(config.files.show_extensions),
+            hover_info: Cell::new(config.files.hover_info),
+            folder_sizes: Cell::new(config.files.folder_sizes),
+            other_programs: config.files.other_programs,
+            sizes: RefCell::default(),
+            counting: RefCell::default(),
+            tip: RefCell::default(),
             show_hidden: Cell::new(config.files.show_hidden),
             focus: Cell::new(Focus::List),
             address: Field::default(),
@@ -713,6 +730,8 @@ impl Files {
                     }
                     drop(tabs);
                     self.end_editing_if_gone();
+                    self.sort_by_size();
+                    self.count_folders();
                     if self.with_tab(|tab| tab.focus.is_some() && !tab.selected.is_empty()) {
                         self.reveal_focus();
                     } else {
@@ -730,7 +749,18 @@ impl Files {
                 Answer::Drives(drives) => _ = self.drives.replace(drives),
                 Answer::Devices(devices) => _ = self.devices.replace(devices),
                 Answer::Facts(facts) => _ = self.facts.replace(Some(facts)),
-                Answer::Total(total) => _ = self.total.replace(Some(total)),
+                Answer::FolderSize(path, bytes) => self.take_size(path, bytes),
+                Answer::FolderSizes => {
+                    self.counting.borrow_mut().clear();
+                    self.sort_by_size();
+                }
+                Answer::Brief(path, rows) => self.tip_rows(&path, rows),
+                Answer::Total(total) => {
+                    self.tip_total(&total);
+                    if self.asked.borrow().as_ref() == Some(&total.path) {
+                        self.total.replace(Some(total));
+                    }
+                }
                 Answer::Known(known) => _ = self.known.replace(known),
                 Answer::Templates(templates) => _ = self.templates.replace(templates),
                 Answer::Icon(key, icon) => self.take_icon(key, icon),
@@ -1285,6 +1315,8 @@ impl Files {
             Item::separator(),
             Item::new(SHOW_HIDDEN, "Hidden files").checked(self.show_hidden.get()).hint("Ctrl+H"),
             Item::new(SHOW_EXTENSIONS, "File extensions").checked(self.show_extensions.get()),
+            Item::new(HOVER_INFO, "Info when pointing at a file").checked(self.hover_info.get()),
+            Item::new(FOLDER_SIZES, "Sizes of folders").checked(self.folder_sizes.get()),
             Item::new(SHOW_DETAILS, "Details pane").checked(self.details.get()).hint("Alt+P"),
             Item::separator(),
             Item::new(SAME_VIEW, "Use this view for all folders").glyph('\u{E8A9}'),
@@ -1318,6 +1350,7 @@ impl Files {
         });
         let Some(first) = entries.first().cloned() else { return };
         let single = entries.len() == 1;
+        let mut others = None;
         let items = if in_bin {
             vec![
                 Item::new(RESTORE, "Restore").glyph('\u{E7A7}'),
@@ -1395,6 +1428,7 @@ impl Files {
             if single && picture {
                 items.push(Item::new(WALLPAPER, "Set as wallpaper").glyph('\u{E771}'));
             }
+            others = self.add_others(&mut items);
             items.push(Item::separator());
             items.push(Item::new(HOLDERS, "Who has it open?").glyph('\u{E716}'));
             items.push(Item::new(PROPERTIES, "Properties").glyph('\u{E90F}').hint("Alt+Enter"));
@@ -1402,8 +1436,38 @@ impl Files {
             items
         };
         self.repaint();
-        if let Some(choice) = menu::show(items, cursor(), false) {
-            self.menu_command(choice);
+        self.choose_from(items, others);
+    }
+
+    /// Puts the entries of WinRAR and others below ours.
+    fn add_others(&self, items: &mut Vec<Item>) -> Option<Others> {
+        if !self.other_programs {
+            return None;
+        }
+        let (folder, paths) = self.with_tab(|tab| {
+            let paths = tab.paths();
+            let folder = paths.first().and_then(|path| path.parent()).map(Path::to_owned);
+            (folder.or_else(|| tab.location.folder().map(Path::to_owned)), paths)
+        });
+        let (others, more) = others::find(&folder?, &paths, OTHERS);
+        if !more.is_empty() {
+            items.push(Item::separator());
+            items.extend(more);
+        }
+        Some(others)
+    }
+
+    fn choose_from(&self, items: Vec<Item>, others: Option<Others>) {
+        let Some(choice) = menu::show(items, cursor(), false) else { return };
+        match others.filter(|others| others.knows(choice)) {
+            Some(others) => {
+                if let Err(error) = others.run(self.hwnd.get(), choice) {
+                    tracing::warn!(%error, "another program did not do what it offered");
+                    self.notice.replace(Some(error.message()));
+                    self.repaint();
+                }
+            }
+            None => self.menu_command(choice),
         }
     }
 
@@ -1415,6 +1479,7 @@ impl Files {
             Item::new(REFRESH, "Refresh").glyph('\u{E72C}').hint("F5"),
             Item::separator(),
         ];
+        let mut others = None;
         if location.folder().is_some() {
             items.extend([
                 Item::submenu("New", self.new_items()).glyph('\u{E710}'),
@@ -1429,6 +1494,10 @@ impl Files {
                 Item::separator(),
                 Item::new(TERMINAL, "Open in terminal").glyph('\u{E756}'),
                 Item::new(COPY_PATH, "Copy path").glyph('\u{E71B}'),
+            ]);
+            others = self.add_others(&mut items);
+            items.extend([
+                Item::separator(),
                 Item::new(PROPERTIES, "Properties").glyph('\u{E90F}'),
                 Item::new(MORE, "More options").glyph('\u{E712}'),
             ]);
@@ -1436,9 +1505,7 @@ impl Files {
             let empty = Item::new(EMPTY_BIN, "Empty Recycle Bin").glyph('\u{E74D}').danger();
             items.push(empty.enabled(!self.is_empty()));
         }
-        if let Some(choice) = menu::show(items, cursor(), false) {
-            self.menu_command(choice);
-        }
+        self.choose_from(items, others);
     }
 
     fn place_menu(&self, location: Location) {
@@ -1579,6 +1646,15 @@ impl Files {
                 save_setting("show_hidden", self.show_hidden.get());
                 self.refresh();
             }
+            HOVER_INFO => {
+                self.hover_info.set(!self.hover_info.get());
+                save_setting("hover_info", self.hover_info.get());
+            }
+            FOLDER_SIZES => {
+                self.folder_sizes.set(!self.folder_sizes.get());
+                save_setting("folder_sizes", self.folder_sizes.get());
+                self.count_folders();
+            }
             SHOW_EXTENSIONS => {
                 self.show_extensions.set(!self.show_extensions.get());
                 save_setting("show_extensions", self.show_extensions.get());
@@ -1619,12 +1695,14 @@ impl Files {
     fn set_order(&self, order: Order) {
         self.order.set(order);
         self.change_tab(|tab| tab.sort(order, self.group.get()));
+        self.sort_by_size();
         self.keep_look();
         self.repaint();
     }
 
     fn set_mode(&self, mode: Mode) {
         self.mode.set(mode);
+        self.count_folders();
         self.keep_look();
         self.scroll_to(self.with_tab(|tab| tab.scroll));
         self.reveal_focus();
@@ -2464,6 +2542,10 @@ const FORMAT: u32 = 49;
 const FAVORITE: u32 = 90;
 const FORGET: u32 = 91;
 const HOLDERS: u32 = 92;
+const HOVER_INFO: u32 = 93;
+const FOLDER_SIZES: u32 = 94;
+/// From here on everything belongs to other programs.
+const OTHERS: u32 = 10_000;
 /// One for each of `GROUPS`, `Mode::ALL` and the first templates.
 const GROUP_BY: u32 = 50;
 const VIEW_AS: u32 = 60;
@@ -2486,7 +2568,13 @@ impl View for Files {
     }
 
     fn input(&self, _: HWND, input: Input<Id>) {
+        // Whoever does something does not want to read.
+        if matches!(input, Input::Press { .. } | Input::Wheel { .. }) {
+            self.hide_tip();
+        }
         match input {
+            Input::Hover(id) => self.tip_for(id),
+            Input::Move { at, held: None } => self.tip_moved(at),
             Input::Press { id, button, at, count } => self.press(id, button, at, count),
             Input::Click { id, button, at } => self.click(id, button, at),
             Input::Release { button, .. } => self.release(button),
@@ -2513,7 +2601,6 @@ impl View for Files {
                 }
                 self.scroll_to(self.with_tab(|tab| tab.scroll) - notches * 3.0 * ROW);
             }
-            _ => {}
         }
     }
 
@@ -2531,7 +2618,10 @@ impl View for Files {
                 self.resized(hwnd);
                 return None;
             }
-            WM_KEYDOWN => _ = self.key(VIRTUAL_KEY(w.0 as u16), false),
+            WM_KEYDOWN => {
+                self.hide_tip();
+                self.key(VIRTUAL_KEY(w.0 as u16), false);
+            }
             WM_SYSKEYDOWN => {
                 if !self.key(VIRTUAL_KEY(w.0 as u16), true) {
                     return None; // Alt+F4 and friends
@@ -2545,6 +2635,7 @@ impl View for Files {
             WM_APP_CHECKED => self.take_checked(),
             WM_COPYDATA => return Some(LRESULT(self.take_tab(l).into())),
             WM_TIMER if w.0 == TRANSFER_TIMER => self.repaint(),
+            WM_TIMER if w.0 == tip::TIP_TIMER => self.show_tip(),
             WM_DEVICECHANGE => {
                 if let Some(worker) = self.worker.get() {
                     worker.drives();
@@ -2553,6 +2644,7 @@ impl View for Files {
             }
             // Something may have been copied elsewhere.
             WM_ACTIVATE => {
+                self.hide_tip();
                 self.repaint();
                 return None;
             }
@@ -2688,6 +2780,38 @@ mod tests {
 
     fn files() -> Rc<Files> {
         Rc::new(Files::new(&Config::default(), &Saved::default()))
+    }
+
+    #[test]
+    fn folders_have_a_size_and_can_be_sorted_by_it() {
+        let folder = sandbox("sizes");
+        for (name, bytes) in [("large", 5000), ("small", 10)] {
+            std::fs::create_dir_all(folder.join(name).join("deeper")).unwrap();
+            std::fs::write(folder.join(name).join("deeper/file"), vec![0; bytes]).unwrap();
+        }
+        let files = files();
+        let window = window(&files, (1000, 600), 1.0);
+        files.open(Location::Folder(folder.clone()));
+        settle(&files, &window, 3);
+        for _ in 0..100 {
+            if files.sizes.borrow().len() == 3 {
+                break;
+            }
+            settle(&files, &window, 1);
+        }
+        let entry = |name: &str| {
+            files.with_tab(|tab| tab.entries.iter().find(|entry| entry.name == name).cloned())
+        };
+        assert_eq!(files.folder_size(&entry("large").unwrap()), Some(5000));
+        assert_eq!(files.folder_size(&entry("Music").unwrap()), Some(0));
+        assert_eq!(files.folder_size(&entry("a.txt").unwrap()), None, "not a folder");
+        files.set_order(Order { by: Column::Size, descending: true });
+        let first = files.with_tab(|tab| tab.entries[0].name.clone());
+        assert_eq!(first, "large");
+        files.folder_sizes.set(false);
+        assert_eq!(files.folder_size(&entry("large").unwrap()), None);
+        drop(window);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -2909,6 +3033,37 @@ mod tests {
     }
 
     #[test]
+    fn a_card_appears_where_the_pointer_rests() {
+        let folder = sandbox("tip");
+        let files = files();
+        let window = window(&files, (1000, 600), 1.0);
+        files.open(Location::Folder(folder.clone()));
+        settle(&files, &window, 2);
+        let index = |name: &str| {
+            files.with_tab(|tab| tab.entries.iter().position(|entry| entry.name == name).unwrap())
+        };
+        let is_there = || files.tip.borrow().is_some();
+        let hwnd = window.hwnd();
+        files.input(hwnd, Input::Hover(Some(Id::Item(index("a.txt")))));
+        let without = window.snapshot().unwrap().2;
+        files.input(hwnd, Input::Move { at: (990.0, 560.0), held: None });
+        files.show_tip();
+        settle(&files, &window, 3);
+        assert!(window.snapshot().unwrap().2 != without, "something is drawn");
+        files.input(hwnd, Input::Hover(Some(Id::Item(index("Music")))));
+        files.show_tip();
+        settle(&files, &window, 3);
+        assert!(is_there());
+        let press = Input::Press { id: None, button: Button::Left, at: (1.0, 1.0), count: 1 };
+        files.input(hwnd, press);
+        assert!(!is_there(), "a click takes it away");
+        files.hover_info.set(false);
+        files.input(hwnd, Input::Hover(Some(Id::Item(0))));
+        assert!(!is_there(), "it can be turned off");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn tabs_come_back() {
         let files = files();
         let _window = window(&files, (1000, 600), 1.0);
@@ -2975,6 +3130,19 @@ mod tests {
         files.set_group(Group::Kind);
         settle(&files, &window, 8);
         save("files-groups.bmp");
+        for (name, at, file) in [
+            ("regedit.exe", (420.0, 300.0), "files-tip.bmp"),
+            ("Web", (420.0, 420.0), "files-tip-folder.bmp"),
+        ] {
+            let index =
+                files.with_tab(|tab| tab.entries.iter().position(|e| e.name == name)).unwrap();
+            files.input(window.hwnd(), Input::Hover(Some(Id::Item(index))));
+            files.input(window.hwnd(), Input::Move { at, held: None });
+            files.show_tip();
+            settle(&files, &window, 8);
+            save(file);
+        }
+        files.hide_tip();
         files.change_tab(|tab| {
             let index = tab.entries.iter().position(|e| e.name == "win.ini").unwrap_or(0);
             tab.choose(index, false, false);

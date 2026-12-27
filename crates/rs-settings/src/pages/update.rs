@@ -11,7 +11,7 @@ use windows::{
     core::BSTR,
 };
 
-use super::{Flag, Hive, children, number_choice, orbit};
+use super::{Flag, Hive, children, number_choice};
 use crate::{
     admin::{self, Task},
     model::{After, Page, Row},
@@ -152,8 +152,30 @@ pub fn own_rows() -> Vec<Row> {
     let moves = Movement::ALL.iter().position(|(movement, ..)| *movement == config.ui.movement);
     vec![
         at_sign_in(),
+        row,
+        Row::new('\u{E777}', "Get updates by itself")
+            .about("Looks after the start and every two hours. A new version is used after the next start")
+            .switch(automatic, |on| sys::set_own("updates", "automatic", on)),
+        Row::new('\u{E946}', "What is new")
+            .about("All versions on GitHub")
+            .open("https://github.com/EWG4/WinnyRust/releases", ""),
+        Row::new('\u{E90E}', "Taskbar")
+            .group("Its parts")
+            .about("Position, style, alignment, hiding, and what it shows")
+            .go(Page::Taskbar),
+        Row::new('\u{E8FC}', "Start").about("Pinned apps, recent files, folders").go(Page::Start),
+        Row::new('\u{E7F4}', "Desktop").about("App folders, shelf, background").go(Page::Desktop),
+        Row::new('\u{E8B7}', "Files")
+            .about("Extensions, hidden files, sizes of folders, WinRAR and others in the menu")
+            .go(Page::Files),
+        Row::new('\u{E708}', "Solar system")
+            .about(if config.orbit.enabled { "On" } else { "Off" })
+            .go(Page::SolarSystem),
+        Row::new('\u{E771}', "Design and colors")
+            .group("Look")
+            .about("Soft or Liquid Glass, every single color, transparency and round corners")
+            .go(Page::Look),
         Row::new('\u{E921}', "Minimizing windows")
-            .group("Movement")
             .about("Flow pours the window into its button, Shrink is like Windows. Also for app folders")
             .choice(
                 Movement::ALL.iter().map(|(.., name)| (*name).to_owned()).collect(),
@@ -165,37 +187,79 @@ pub fn own_rows() -> Vec<Row> {
                     Ok(())
                 },
             ),
+        Row::new('\u{E70F}', "All settings as a text file")
+            .group("For experts")
+            .about("Every setting with an explanation")
+            .button("Open", || {
+                let file = Config::ensure_file()?;
+                rs_ui::shell::launch_with("notepad.exe", &format!("\"{}\"", file.display()))?;
+                Ok(After::Stay)
+            }),
+    ]
+}
+
+/// The desktop, as far as only this program has it.
+pub fn desktop_rows() -> Vec<Row> {
+    let desktop = Config::load().unwrap_or_default().desktop;
+    vec![
         Row::new('\u{F168}', "App folders")
-            .group("On the desktop")
             .about("Drop one icon onto another to put both into a folder. No file is moved")
-            .switch(config.desktop.app_folders, |on| sys::set_own("desktop", "app_folders", on)),
+            .switch(desktop.app_folders, |on| sys::set_own("desktop", "app_folders", on)),
         Row::new('\u{E7B8}', "Shelf")
             .about("Drag files to the side of the screen to keep them at hand")
-            .switch(config.desktop.shelf, |on| sys::set_own("desktop", "shelf", on)),
-        Row::new('\u{F246}', "Spaces")
-            .group("On the taskbar")
-            .about("Open all programs of a task in their places. The button next to Start, or Win+Y")
-            .switch(config.bar.spaces, |on| sys::set_own("bar", "spaces", on)),
-        orbit::open(),
-        orbit::start(&config.orbit),
-        orbit::shortcut(&config.orbit),
-        orbit::after(&config.orbit),
-        orbit::lock(&config.orbit),
-        orbit::online(&config.orbit),
-        orbit::place(&config.orbit),
-        Row::new('\u{E90E}', "Taskbar").group("More").about("Side, style, height and what it shows").go(Page::Taskbar),
-        Row::new('\u{E771}', "Design and colors")
-            .group("Look")
-            .about("Every single color, transparency and round corners")
-            .go(Page::Look),
-        Row::new('\u{E8FC}', "Start").about("Pinned apps, recent files and folders").go(Page::Start),
-        row,
-        Row::new('\u{E777}', "Get updates by itself")
-            .about("Looks after the start and every two hours. A new version is used after the next start")
-            .switch(automatic, |on| sys::set_own("updates", "automatic", on)),
-        Row::new('\u{E946}', "What is new")
-            .about("All versions on GitHub")
-            .open("https://github.com/EWG4/WinnyRust/releases", ""),
+            .switch(desktop.shelf, |on| sys::set_own("desktop", "shelf", on)),
+        Row::new('\u{E8B9}', "Background")
+            .group("Related")
+            .about("Picture, color, slideshow")
+            .go(Page::Background),
+        Row::new('\u{E8B9}', "Desktop icons").about("This PC, Recycle Bin").go(Page::DesktopIcons),
+    ]
+}
+
+/// Our own file manager.
+pub fn file_rows() -> Vec<Row> {
+    let files = Config::load().unwrap_or_default().files;
+    let own = |row: Row, on: bool, key: &'static str| {
+        row.switch(on, move |on| sys::set_own("files", key, on))
+    };
+    vec![
+        own(
+            Row::new('\u{E8B7}', "Show file extensions").group("What it shows"),
+            files.show_extensions,
+            "show_extensions",
+        ),
+        own(Row::new('\u{E7B3}', "Show hidden files"), files.show_hidden, "show_hidden"),
+        own(
+            Row::new('\u{E8B9}', "Previews").about("Pictures and videos instead of icons"),
+            files.thumbnails,
+            "thumbnails",
+        ),
+        own(
+            Row::new('\u{EDA2}', "Sizes of folders")
+                .about("Added up in the background, while everything else goes first"),
+            files.folder_sizes,
+            "folder_sizes",
+        ),
+        own(
+            Row::new('\u{E946}', "Info when pointing at a file").about("Size, date and more"),
+            files.hover_info,
+            "hover_info",
+        ),
+        own(
+            Row::new('\u{E71D}', "Other programs in the menu")
+                .group("Together with others")
+                .about("WinRAR, 7-Zip, editors and more, when you right click a file"),
+            files.other_programs,
+            "other_programs",
+        ),
+        own(
+            Row::new('\u{E8E5}', "Open folders with Files")
+                .about("Off: Windows Explorer opens them"),
+            files.replace_explorer,
+            "replace_explorer",
+        ),
+        Row::new('\u{E8E5}', "Default apps").group("Related").go(Page::DefaultApps),
+        Row::new('\u{EDA2}', "Storage").go(Page::Storage),
     ]
 }
 

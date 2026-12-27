@@ -26,9 +26,12 @@ jobs:
       - name: Package
         run: |
           ./scripts/package.ps1
-          Compress-Archive -Path dist/rs-shell/* -DestinationPath rs-shell-x64.zip
-          $hash = (Get-FileHash rs-shell-x64.zip -Algorithm SHA256).Hash.ToLower()
-          Set-Content rs-shell-x64.zip.sha256 "$hash  rs-shell-x64.zip" -Encoding ascii
+          # Installed copies fetch the ZIP file, people the program.
+          foreach ($file in 'rs-shell-x64.zip', 'WinnyRust-Setup.exe') {
+            Move-Item "dist/$file" $file
+            $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+            Set-Content "$file.sha256" "$hash  $file" -Encoding ascii
+          }
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -43,10 +46,10 @@ jobs:
             "## What is new"
             ($own -split '\r?\n', 2)[1].Trim()
             "## Install"
-            "Extract the ZIP file and open install.exe. Installed copies update themselves. See the README for more."
+            "Download **WinnyRust-Setup.exe** and open it. Installed copies update themselves. The ZIP file has the same programs one by one. See the README for more."
             "<details><summary>Earlier versions</summary>"
             ($older -join "`n").Trim()
             "</details>"
           ) -join "`n`n"
           Set-Content notes.md $text -Encoding utf8
-          gh release create $env:GITHUB_REF_NAME rs-shell-x64.zip rs-shell-x64.zip.sha256 --title "WinnyRust $env:GITHUB_REF_NAME" --notes-file notes.md
+          gh release create $env:GITHUB_REF_NAME WinnyRust-Setup.exe WinnyRust-Setup.exe.sha256 rs-shell-x64.zip rs-shell-x64.zip.sha256 --title "WinnyRust $env:GITHUB_REF_NAME" --notes-file notes.md

@@ -33,7 +33,8 @@ const HELP: &str = "\
 rs-shell-boot: rs-shell session supervisor
 
   (no option)          Run as the session's shell. Refused while explorer.exe is the shell.
-  --skip-autorun       The same, without starting the startup programs.
+  --start              Take the place of explorer.exe now, without signing out.
+  --skip-autorun       The same as without an option, without starting the startup programs.
   --dry-run            Run beside explorer.exe. Changes nothing permanent.
   --install            Copy rs-shell to %LOCALAPPDATA%\\Programs and add it to Start and to
                        Settings > Apps. explorer.exe stays the shell. Same as install.exe.
@@ -60,9 +61,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        [] if setup::is_installer() => setup::with_messages(),
         [] => run(RunMode::Shell, true),
         ["--skip-autorun"] => run(RunMode::Shell, false),
+        ["--start"] => switch(borrow::take_place),
         ["--dry-run"] => run(RunMode::DryRun, false),
         ["--install-hkcu"] => install_command(false),
         ["--install-hkcu", "--not-a-vm"] => install_command(true),

@@ -173,6 +173,14 @@ fn shortcuts() -> Vec<Shortcut> {
         .collect()
 }
 
+/// On a drive that is built in and answers quickly.
+pub fn is_local(path: &Path) -> bool {
+    const FIXED: u32 = 3;
+    let Some(root) = path.ancestors().last() else { return false };
+    // SAFETY: the string outlives the call.
+    unsafe { GetDriveTypeW(&HSTRING::from(root)) == FIXED }
+}
+
 /// On another computer, which may be off and would keep us waiting.
 fn is_remote(path: &Path) -> bool {
     const REMOTE: u32 = 4;

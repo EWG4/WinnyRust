@@ -12,7 +12,7 @@ use std::{
 use anyhow::Context;
 use rs_ipc::{
     client::{Client, ClientEvent},
-    config::{self, BarStyle, Config, Edge, Indicator, ScreenConfig, is_between},
+    config::{self, BarStyle, Config, Edge, Indicator, OrbitConfig, ScreenConfig, is_between},
     focus,
     protocol::{Component, Event, LauncherPage, PanicReason, Request, RunMode},
     slideshow, taskbar,
@@ -147,7 +147,7 @@ const COPY_DELAY: u32 = 150;
 /// Until the program behind has the keyboard again.
 const TYPE_DELAY: u32 = 90;
 /// How often a bar that hides looks whether the pointer has gone.
-const HIDE_INTERVAL: u32 = 350;
+const HIDE_INTERVAL: u32 = 120;
 const SLIDE_INTERVAL: u32 = 10;
 /// More notifications at once would cover the screen.
 const MOST_TOASTS: usize = 4;
@@ -826,8 +826,8 @@ impl App {
     /// Opens the solar system when nobody has used the computer for as long as the user wants.
     fn watch_idle(&self, hwnd: HWND) {
         const AGAIN: Duration = Duration::from_secs(60);
-        let minutes = self.config.borrow().orbit.after_minutes;
-        if minutes == 0 || self.mode != RunMode::Shell {
+        let OrbitConfig { enabled, after_minutes: minutes, .. } = self.config.borrow().orbit;
+        if !enabled || minutes == 0 || self.mode != RunMode::Shell {
             return stop_timer(hwnd, IDLE_TIMER);
         }
         let wanted = Duration::from_secs(u64::from(minutes.min(24 * 60)) * 60);
@@ -2264,7 +2264,8 @@ impl App {
             Shortcut::Launch(what) => self.launch(what.to_owned()),
             Shortcut::Snip => self.start_snip(hwnd),
             Shortcut::Orbit => {
-                if self.config.borrow().orbit.shortcut {
+                let orbit = self.config.borrow().orbit.clone();
+                if orbit.enabled && orbit.shortcut {
                     self.open_orbit(false);
                 }
             }
@@ -2673,7 +2674,7 @@ impl App {
         self.update_fullscreen(hwnd);
         self.tick(hwnd);
         if config.autohide {
-            set_timer(hwnd, HIDE_TIMER, 4 * HIDE_INTERVAL);
+            set_timer(hwnd, HIDE_TIMER, 12 * HIDE_INTERVAL);
         }
         set_timer(hwnd, SETTLE_TIMER, SETTLE_DELAY);
         // New bars leave a lot behind that is not needed again.
@@ -2851,6 +2852,8 @@ impl App {
                     let look = config.desktop.clone();
                     (bar.edge, bar.style, bar.height, bar.all_monitors, bar.autohide, taskbar, look)
                 };
+                // Of Windows, not in our own file.
+                self.centered.set(taskbar_is_centered());
                 if shape(&old) == shape(&config) {
                     self.tick(hwnd);
                 } else {

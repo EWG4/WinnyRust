@@ -116,25 +116,27 @@ app that needs it.
 
 For Windows 11 x64. No administrator rights needed.
 
-1. Download **[rs-shell-x64.zip](https://github.com/EWG4/WinnyRust/releases/latest/download/rs-shell-x64.zip)**.
-2. Right-click it, **Extract All**.
-3. Open **install.exe** in the extracted folder.
+1. Download **[WinnyRust-Setup.exe](https://github.com/EWG4/WinnyRust/releases/latest/download/WinnyRust-Setup.exe)**
+   and open it.
+2. Choose whether it starts with Windows, whether you want the solar system, and whether it starts right away.
+3. **Install**.
 
-`explorer.exe` stays your shell. **Start > Try rs-shell** runs rs-shell beside it. If `explorer.exe` ends
-meanwhile, rs-shell takes over until the next sign-in.
+It takes the place of `explorer.exe` at once. Folder windows close, everything else stays open. If you did not
+start it right away: **Start > Start WinnyRust**.
 
-The programs are new and not signed, so SmartScreen stops install.exe with "Windows protected your PC". Whether
-to run it anyway (**More info**) is your decision. GitHub builds the ZIP file from this source code, and its
+The programs are new and not signed, so SmartScreen stops the download with "Windows protected your PC". Whether
+to run it anyway (**More info**) is your decision. GitHub builds it from this source code, and its
 SHA-256 is on the [release page](https://github.com/EWG4/WinnyRust/releases/latest). You can also
 [build it yourself](#build).
 
 **Update:** by itself. Twice a day rs-shell asks GitHub for a newer version, checks its SHA-256, and uses it after
 the next start. It sends nothing about you. Settings > Windows Update has a button to do it now and a switch to
-turn it off. Version 0.1.0 cannot do this yet; there, repeat the three steps once.
+turn it off. Version 0.1.0 cannot do this yet; there, repeat the steps once.
 
 ### Make it your shell
 
-Settings > WinnyRust > **Start with Windows**. Then sign out and in again. Only your user is affected.
+The first switch in the installer, or later Settings > WinnyRust > **Start with Windows**. It counts from the next
+sign-in on. Only your user is affected.
 
 ### Go back
 
@@ -142,7 +144,7 @@ Ctrl+Alt+Shift+Backspace brings `explorer.exe` back at once and undoes the step 
 
 ### Uninstall
 
-Settings > Apps > Installed apps > rs-shell. Your settings stay in `%LOCALAPPDATA%\rs-shell`; delete that
+Settings > Apps > Installed apps > WinnyRust. Your settings stay in `%LOCALAPPDATA%\rs-shell`; delete that
 folder if you do not want them any more.
 
 ## Build
@@ -167,6 +169,7 @@ The programs are then in `dist\rs-shell`. `rs-shell-boot.exe --help` lists what 
 | `rs-files`, `rs-settings`, `rs-tasks` | Files, settings, task manager |
 | `rs-apps` | Rusty Player |
 | `rs-orbit` | The solar system |
+| `rs-setup` | The installer, one file with all the others in it |
 
 ## Good to know
 

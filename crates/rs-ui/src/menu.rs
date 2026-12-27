@@ -23,6 +23,7 @@ use windows::Win32::{
 
 use crate::{
     geometry::{Rect, rect},
+    image::Icon,
     monitor::Screen,
     motion::Feel,
     painter::{Align, Painter},
@@ -41,6 +42,8 @@ pub struct Item {
     id: u32,
     label: String,
     glyph: Option<char>,
+    /// Instead of the glyph, such as the one of another program.
+    icon: Option<Icon>,
     hint: String,
     disabled: bool,
     checked: bool,
@@ -55,6 +58,14 @@ impl Item {
         Self { id, label: label.into(), ..Self::default() }
     }
 
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    pub fn is_separator(&self) -> bool {
+        self.separator
+    }
+
     pub fn separator() -> Self {
         Self { separator: true, disabled: true, ..Self::default() }
     }
@@ -65,6 +76,11 @@ impl Item {
 
     pub fn glyph(mut self, glyph: char) -> Self {
         self.glyph = Some(glyph);
+        self
+    }
+
+    pub fn icon(mut self, icon: Option<Icon>) -> Self {
+        self.icon = icon;
         self
     }
 
@@ -170,8 +186,14 @@ fn show_at(
         }
     }
     let levels = session.levels.take();
-    levels.into_iter().for_each(ViewWindow::fade_out);
-    session.choice.get()
+    let choice = session.choice.get();
+    if choice.is_some() {
+        // What was chosen may keep this thread busy, and a menu that fades would stay until then.
+        drop(levels);
+    } else {
+        levels.into_iter().for_each(ViewWindow::fade_out);
+    }
+    choice
 }
 
 fn size(items: &[Item], scale: f32) -> (f32, f32) {
@@ -362,6 +384,9 @@ impl View for Level {
             let glyph = if item.checked { Some('\u{E73E}') } else { item.glyph };
             if let Some(glyph) = glyph {
                 painter.glyph(rect(row.x, row.y, GLYPH, row.h), glyph, 14.0, color);
+            } else if let Some(icon) = &item.icon {
+                let place = rect(row.x, row.y, GLYPH, row.h).middle(16.0, 16.0);
+                painter.icon(place, icon, if item.disabled { 0.4 } else { 1.0 });
             }
             let text = row.skip_left(GLYPH).skip_right(12.0);
             let hint =

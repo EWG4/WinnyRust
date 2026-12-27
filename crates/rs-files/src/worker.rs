@@ -20,6 +20,7 @@ use rs_ui::image::{self, Icon};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+    System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN},
     UI::WindowsAndMessaging::PostMessageW,
 };
 
@@ -52,6 +53,12 @@ pub enum Answer {
     Drives(Vec<Drive>),
     Devices(Vec<shellspace::Device>),
     Facts(Facts),
+    /// Names and values for the card below the pointer.
+    Brief(PathBuf, Vec<(String, String)>),
+    /// How many bytes are in a folder of the list.
+    FolderSize(PathBuf, u64),
+    /// All of them are counted.
+    FolderSizes,
     /// The size of a folder, so far.
     Total(Total),
     /// What the home page and the sidebar show besides folders.
@@ -85,6 +92,7 @@ enum Note {
 enum Look {
     Picture(Picture),
     Facts(Entry, u32),
+    Brief(Entry),
 }
 
 struct Picture {
@@ -108,6 +116,10 @@ pub struct Worker {
     post: Post,
     /// Tells the thread that adds up a folder to give up.
     measuring: RefCell<Arc<AtomicBool>>,
+    /// The same for the card below the pointer.
+    measuring_tip: RefCell<Arc<AtomicBool>>,
+    /// The same for the folders in the list.
+    counting: RefCell<Arc<AtomicBool>>,
     /// The newest listing. Older searches stop.
     current: Arc<AtomicUsize>,
 }
@@ -213,7 +225,19 @@ impl Worker {
         let looks = pictures;
         let measuring = RefCell::default();
         Ok((
-            Self { lists, drives, devices, places, notes, looks, post: own, measuring, current },
+            Self {
+                lists,
+                drives,
+                devices,
+                places,
+                notes,
+                looks,
+                post: own,
+                measuring,
+                measuring_tip: RefCell::default(),
+                counting: RefCell::default(),
+                current,
+            },
             results,
         ))
     }
@@ -264,6 +288,10 @@ impl Worker {
         let _ = self.lists.send(List::Templates);
     }
 
+    pub fn brief(&self, entry: &Entry) {
+        let _ = self.looks.send(Look::Brief(entry.clone()));
+    }
+
     /// `page` counts for documents.
     pub fn facts(&self, entry: &Entry, page: u32) {
         let _ = self.looks.send(Look::Facts(entry.clone(), page));
@@ -271,12 +299,51 @@ impl Worker {
 
     /// Adds up a folder on a thread of its own, instead of the one before. `None` only stops.
     pub fn measure(&self, folder: Option<PathBuf>) {
+        self.measure_with(&self.measuring, folder);
+    }
+
+    pub fn measure_for_tip(&self, folder: Option<PathBuf>) {
+        self.measure_with(&self.measuring_tip, folder);
+    }
+
+    fn measure_with(&self, running: &RefCell<Arc<AtomicBool>>, folder: Option<PathBuf>) {
         let stop = Arc::new(AtomicBool::new(false));
-        self.measuring.replace(Arc::clone(&stop)).store(true, Ordering::Relaxed);
+        running.replace(Arc::clone(&stop)).store(true, Ordering::Relaxed);
         let Some(folder) = folder else { return };
         let post = self.post.clone();
         let result = std::thread::Builder::new().name("measure".into()).spawn(move || {
             facts::measure(&folder, &stop, |total| _ = post.send(Answer::Total(total)));
+        });
+        if let Err(error) = result {
+            tracing::error!(%error, "could not start a thread");
+        }
+    }
+
+    /// Adds up one folder after the other, and gives up on those before.
+    pub fn count_folders(&self, folders: Vec<PathBuf>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        self.counting.replace(Arc::clone(&stop)).store(true, Ordering::Relaxed);
+        if folders.is_empty() {
+            return;
+        }
+        let post = self.post.clone();
+        let result = std::thread::Builder::new().name("count".into()).spawn(move || {
+            // Everything else gets the processor and the drive first.
+            // SAFETY: only changes this thread, which ends afterwards.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+            for folder in folders {
+                let mut bytes = None;
+                facts::measure(&folder, &stop, |total| {
+                    bytes = total.finished.then_some(total.bytes);
+                });
+                let Some(bytes) = bytes else { return };
+                if !post.send(Answer::FolderSize(folder, bytes)) {
+                    return;
+                }
+            }
+            if !stop.load(Ordering::Relaxed) {
+                post.send(Answer::FolderSizes);
+            }
         });
         if let Err(error) = result {
             tracing::error!(%error, "could not start a thread");
@@ -341,6 +408,11 @@ fn pictures(jobs: &Receiver<Look>, post: &Post) {
             Some(Look::Picture(job)) => job,
             Some(Look::Facts(entry, page)) => {
                 post.send(Answer::Facts(facts::look(&entry, page)));
+                continue;
+            }
+            Some(Look::Brief(entry)) => {
+                let rows = facts::brief(&entry);
+                post.send(Answer::Brief(entry.path, rows));
                 continue;
             }
             None => continue,

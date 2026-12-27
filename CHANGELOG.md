@@ -1,5 +1,33 @@
 # Changes
 
+## 0.3.2
+
+**One file to install**
+
+- WinnyRust-Setup.exe is everything in one file, with a window of its own. Choose whether it starts with Windows, whether you want the solar system, and whether it starts right away.
+- It takes the place of Windows Explorer at once, also the first time. Before, both could be there together.
+- Reads its programs ahead while it starts, which helps where a virus scanner looks at each of them first.
+
+**Files**
+
+- WinRAR, 7-Zip, editors and other programs are in the menu of files, folders and the desktop. Also those that only use the new menu of Windows 11.
+- Folders show their size. They are added up in the background, and everything else goes first.
+- Rest the pointer on a file or folder to see its size, date, picture and more, without a click.
+- Each of these can be turned off in Settings > WinnyRust > Files.
+
+**Taskbar**
+
+- A right click works along the whole edge, also between the islands of the floating taskbar.
+- Alignment: Left works at once.
+- Hide by itself reacts sooner and slides more smoothly.
+
+**Everything else**
+
+- Menus are gone the moment you click, such as Refresh on the desktop.
+- Task Manager goes on measuring behind a game or minimized, less often and with a lower priority. The charts keep their time.
+- The solar system can be turned off completely.
+- Settings: a page each for Desktop, Files and Solar system, and the search knows the names Windows uses, such as auto-hide.
+
 ## 0.3.1
 
 - Start with Windows: a switch at the top of Settings > WinnyRust. No more command in PowerShell.

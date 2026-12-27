@@ -12,6 +12,7 @@ pub mod holders;
 pub mod newfiles;
 mod office;
 pub mod ops;
+pub mod others;
 pub mod peek;
 pub mod places;
 pub mod shellmenu;

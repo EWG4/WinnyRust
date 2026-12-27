@@ -67,6 +67,13 @@ pub fn rows() -> Vec<Row> {
             bar.show_widgets,
             "show_widgets",
         ),
+        flag(
+            Row::new('\u{F246}', "Spaces").about(
+                "Open all programs of a task in their places. The button next to Start, or Win+Y",
+            ),
+            bar.spaces,
+            "spaces",
+        ),
         flag(Row::new('\u{E823}', "Seconds in the clock"), bar.show_seconds, "show_seconds"),
         flag(Row::new('\u{EA8F}', "Notification bell"), bar.show_bell, "show_bell"),
         flag(

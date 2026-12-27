@@ -94,6 +94,29 @@ pub fn save(hits: &[Hit]) -> io::Result<()> {
     std::fs::rename(&temporary, &file)
 }
 
+/// What people call a setting that has another name here. Such as in Windows.
+fn other_words(row: &str) -> &'static str {
+    const WORDS: [(&str, &str); 16] = [
+        ("Hide by itself", "auto-hide autohide automatically hiding"),
+        ("Alignment", "left center middle icons behaviors"),
+        ("Style", "floating full width islands dock"),
+        ("Position", "top bottom left right side move"),
+        ("Height", "size bigger smaller"),
+        ("On every screen", "all displays monitors second"),
+        ("Icons beside the clock", "tray system corner overflow hidden"),
+        ("Processor and memory", "cpu ram load"),
+        ("Start with Windows", "autostart startup boot shell sign in run"),
+        ("Get updates by itself", "automatic update"),
+        ("Minimizing windows", "animation movement effects flow shrink"),
+        ("Sizes of folders", "folder size"),
+        ("Other programs in the menu", "winrar 7-zip 7zip context right click extract"),
+        ("Info when pointing at a file", "hover tooltip"),
+        ("Open by itself", "screen saver idle"),
+        ("Solar system", "off disable 3d"),
+    ];
+    WORDS.iter().find(|(name, _)| *name == row).map_or("", |(_, words)| words)
+}
+
 /// Every word has to be in the title or among the words of the page. Best first.
 pub fn search(index: &[Hit], text: &str) -> Vec<Hit> {
     let text = text.trim().to_lowercase();
@@ -107,7 +130,9 @@ pub fn search(index: &[Hit], text: &str) -> Vec<Hit> {
             let title = hit.row.as_deref().unwrap_or(about.title).to_lowercase();
             let all = match &hit.row {
                 None => format!("{title} {}", about.words),
-                Some(_) => format!("{title} {}", about.title.to_lowercase()),
+                Some(row) => {
+                    format!("{title} {} {}", about.title.to_lowercase(), other_words(row))
+                }
             };
             if !text.split_whitespace().all(|word| all.contains(word)) {
                 return None;
@@ -151,5 +176,8 @@ mod tests {
         let found = search(&index, "refresh");
         assert_eq!(found, [row(Page::Display, "Refresh rate"), page(Page::AdvancedDisplay)]);
         assert!(search(&index, " ").is_empty());
+        // Under the name it has in Windows.
+        let index = [row(Page::Taskbar, "Hide by itself"), row(Page::Files, "Previews")];
+        assert_eq!(search(&index, "auto-hide taskbar"), [row(Page::Taskbar, "Hide by itself")]);
     }
 }

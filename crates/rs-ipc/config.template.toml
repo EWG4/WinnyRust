@@ -52,6 +52,9 @@
 #: show_hidden = false
 #: show_extensions = true
 #: thumbnails = true
+#: hover_info = true            # a card with size and date when the pointer rests on a file
+#: folder_sizes = true          # folders are added up in the background
+#: other_programs = true        # WinRAR, 7-Zip and others in the menu
 #: replace_explorer = true       # the folder button on the taskbar opens rs-files
 
 [desktop]                        # only when rs-shell is the shell
@@ -83,6 +86,7 @@
 #: automatic = true
 
 [orbit]                          # the solar system, Win+Shift+E
+#: enabled = true                # false: no trace of it
 #: start = "system"             # or "earth": low above it, along the blue line
 #: shortcut = true
 #: after_minutes = 0             # opens by itself after so many minutes; 0: never

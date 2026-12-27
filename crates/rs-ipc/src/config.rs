@@ -45,6 +45,8 @@ pub enum StartView {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OrbitConfig {
+    /// Without it there is no shortcut, no menu entry, and it never opens by itself.
+    pub enabled: bool,
     /// What it shows first.
     pub start: StartView,
     /// Win+Shift+E, and an entry in the menu of the desktop.
@@ -65,6 +67,7 @@ pub struct OrbitConfig {
 impl Default for OrbitConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             start: StartView::System,
             shortcut: true,
             after_minutes: 0,
@@ -266,13 +269,27 @@ pub struct FilesConfig {
     pub show_extensions: bool,
     /// Pictures instead of icons where there is a preview.
     pub thumbnails: bool,
+    /// A card with size, date and more when the pointer rests on a file.
+    pub hover_info: bool,
+    /// Adds up the folders on the screen, slowly and in the background.
+    pub folder_sizes: bool,
+    /// WinRAR, 7-Zip and others in the menu of files.
+    pub other_programs: bool,
     /// The File Explorer button on the taskbar opens rs-files.
     pub replace_explorer: bool,
 }
 
 impl Default for FilesConfig {
     fn default() -> Self {
-        Self { show_hidden: false, show_extensions: true, thumbnails: true, replace_explorer: true }
+        Self {
+            show_hidden: false,
+            show_extensions: true,
+            thumbnails: true,
+            hover_info: true,
+            folder_sizes: true,
+            other_programs: true,
+            replace_explorer: true,
+        }
     }
 }
 

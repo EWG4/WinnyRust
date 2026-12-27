@@ -12,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::mpsc::Receiver,
+    time::Instant,
 };
 
 use anyhow::Context;
@@ -38,10 +39,10 @@ use windows::{
                 VK_N, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
             },
             WindowsAndMessaging::{
-                FindWindowW, IsIconic, PostMessageW, PostQuitMessage, SIZE_MINIMIZED, SW_SHOW,
-                SetTimer, ShowWindow, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-                WM_LBUTTONUP, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
-                WS_EX_APPWINDOW,
+                FindWindowW, GetForegroundWindow, IsIconic, IsWindowVisible, PostMessageW,
+                PostQuitMessage, SIZE_MINIMIZED, SW_SHOW, SetTimer, ShowWindow, WA_INACTIVE,
+                WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP,
+                WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WS_EX_APPWINDOW,
             },
         },
     },
@@ -121,6 +122,7 @@ pub struct Tasks {
     curves: RefCell<HashMap<Series, VecDeque<f32>>>,
     /// Counts measurements, so that charts can slide with each one.
     serial: Cell<u32>,
+    measured: Cell<Instant>,
     windows: RefCell<Windows>,
     known: RefCell<Known>,
     asked: RefCell<HashSet<(u32, i64)>>,
@@ -211,6 +213,35 @@ pub fn run(config: &Config, by_network: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Milliseconds until the next measurement. Nobody waits for one while another program is in front,
+/// but it goes on, so that the charts show what happened in the meantime.
+fn pace(hwnd: HWND, interval: u32) -> u32 {
+    const BEHIND: u32 = 2000;
+    const UNSEEN: u32 = 5000;
+    // SAFETY: only looks at windows.
+    let (seen, front) = unsafe {
+        (
+            IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool(),
+            GetForegroundWindow() == hwnd,
+        )
+    };
+    match interval {
+        0 => 0,
+        _ if !seen => interval.max(UNSEEN),
+        _ if !front => interval.max(BEHIND),
+        _ => interval,
+    }
+}
+
+/// How many places in a chart the time since the last measurement takes.
+fn steps_between(last: Instant, interval: u32) -> u32 {
+    if interval == 0 {
+        return 1;
+    }
+    let steps = last.elapsed().as_secs_f32() * 1000.0 / interval as f32;
+    (steps.round() as u32).clamp(1, 60)
+}
+
 impl Tasks {
     fn new(saved: Saved, history: History) -> Self {
         Self {
@@ -221,6 +252,7 @@ impl Tasks {
             totals: RefCell::default(),
             curves: RefCell::default(),
             serial: Cell::new(0),
+            measured: Cell::new(Instant::now()),
             windows: RefCell::default(),
             known: RefCell::default(),
             asked: RefCell::default(),
@@ -300,9 +332,14 @@ impl Tasks {
                 Answer::Sample(sample, windows) => {
                     // The first measurement has nothing to compare with, so it knows no rates.
                     if self.serial.get() > 0 {
-                        self.remember(&sample.totals);
+                        // Behind a game it measures less often, but the charts keep their time.
+                        for _ in 0..steps_between(self.measured.get(), self.saved.borrow().interval)
+                        {
+                            self.remember(&sample.totals);
+                        }
                         self.follow_power(&sample.processes);
                     }
+                    self.measured.set(Instant::now());
                     self.serial.set(self.serial.get().wrapping_add(1));
                     self.ask_about(&sample.processes);
                     self.history.borrow_mut().count(&sample.processes, &self.known.borrow());
@@ -804,15 +841,22 @@ impl View for Tasks {
                 return None;
             }
             WM_TIMER if w.0 == MEASURE_TIMER => {
-                let interval = self.saved.borrow().interval;
+                let interval = pace(hwnd, self.saved.borrow().interval);
                 if interval != 0 {
                     self.set_timer(interval);
                 }
-                // Nobody looks at a minimized window, so it costs nothing.
-                // SAFETY: our own live window.
-                if !unsafe { IsIconic(hwnd) }.as_bool() {
-                    self.measure();
+                self.measure();
+            }
+            WM_ACTIVATE => {
+                let back = w.0 as u32 & 0xffff == WA_INACTIVE;
+                if let Err(error) = actions::step_back(back) {
+                    tracing::debug!(%error, "the priority stays as it is");
                 }
+                // Up to date at once when somebody looks again.
+                if !back && self.serial.get() > 0 && self.saved.borrow().interval != 0 {
+                    self.set_timer(10);
+                }
+                return None;
             }
             WM_APP_ANSWER => self.take_answers(),
             WM_APP_TRAY if matches!(l.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => self.show_again(),

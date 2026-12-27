@@ -1,4 +1,4 @@
-//! `install.exe`, which is this program under another name, and `--uninstall`.
+//! `--install`, which the window of `rs-setup` runs, and `--uninstall`.
 //!
 //! Everything is for the current user only: the files, two entries in Start and one in
 //! Settings > Apps. Which shell Windows uses is not touched, see `install.rs` for that.
@@ -6,7 +6,6 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -28,15 +27,9 @@ use windows::{
                 QueryFullProcessImageNameW,
             },
         },
-        UI::{
-            Shell::{FOLDERID_Programs, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
-            WindowsAndMessaging::{
-                IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_SETFOREGROUND,
-                MB_YESNO, MESSAGEBOX_STYLE, MessageBoxW,
-            },
-        },
+        UI::Shell::{FOLDERID_Programs, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
     },
-    core::{HSTRING, PWSTR, w},
+    core::PWSTR,
 };
 
 use crate::{
@@ -49,44 +42,9 @@ const BOOT: &str = "rs-shell-boot.exe";
 const EXTRAS: [&str; 2] = ["config.toml", "vm-rollback.ps1"];
 const ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\rs-shell";
 const LINKS: [(&str, &str); 2] =
-    [("Try rs-shell.lnk", "--dry-run"), ("Back to Windows Explorer.lnk", "--restore")];
-
-/// Whether somebody opened `install.exe`.
-pub fn is_installer() -> bool {
-    std::env::current_exe().is_ok_and(|exe| {
-        exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("install.exe"))
-    })
-}
-
-/// The installation with message boxes, for a double click.
-pub fn with_messages() -> anyhow::Result<()> {
-    let folder = match install() {
-        Ok(folder) => folder,
-        Err(error) => {
-            ask(&format!("rs-shell could not be installed.\n\n{error:#}"), MB_ICONERROR);
-            return Err(error);
-        }
-    };
-    if running().is_some() {
-        ask(
-            "rs-shell is installed.\n\nIt is running already. The new version is used after the \
-             next sign-in.",
-            MB_ICONINFORMATION,
-        );
-        return Ok(());
-    }
-    let question = "rs-shell is installed, and Windows Explorer is still your shell.\n\n\
-                    Try rs-shell beside it now? You can also do that later with \
-                    Start > Try rs-shell.\n\nCtrl+Alt+Shift+Backspace ends it.";
-    if ask(question, MB_YESNO | MB_ICONQUESTION) {
-        Command::new(folder.join(BOOT))
-            .arg("--dry-run")
-            .current_dir(&folder)
-            .spawn()
-            .context("could not start rs-shell")?;
-    }
-    Ok(())
-}
+    [("Start WinnyRust.lnk", "--start"), ("Back to Windows Explorer.lnk", "--restore")];
+/// From before 0.3.2.
+const OLD_LINK: &str = "Try rs-shell.lnk";
 
 /// Whether every program is there.
 pub fn check_package(folder: &Path) -> anyhow::Result<()> {
@@ -124,12 +82,13 @@ pub fn install() -> anyhow::Result<PathBuf> {
     let boot = text(&folder.join(BOOT))?;
     let menu = menu()?;
     fs::create_dir_all(&menu).context("could not write to the Start menu")?;
+    let _ = fs::remove_file(menu.join(OLD_LINK));
     for (name, arguments) in LINKS {
         write_link(&text(&menu.join(name))?, &boot, arguments)
             .context("could not write to the Start menu")?;
     }
     let entry = [
-        ("DisplayName", "rs-shell".to_owned()),
+        ("DisplayName", "WinnyRust".to_owned()),
         ("DisplayVersion", rs_ipc::version()),
         ("Publisher", "WinnyRust".to_owned()),
         ("DisplayIcon", boot.clone()),
@@ -164,7 +123,7 @@ pub fn uninstall() -> anyhow::Result<String> {
     }
     remove_files(&folder, &std::env::temp_dir());
     let menu = menu()?;
-    for (name, _) in LINKS {
+    for name in LINKS.iter().map(|(name, _)| *name).chain([OLD_LINK]) {
         let _ = fs::remove_file(menu.join(name));
     }
     // Both only if nothing of somebody else is in there.
@@ -311,16 +270,10 @@ fn text(path: &Path) -> anyhow::Result<String> {
     Ok(path.to_str().context("the path is not valid Unicode")?.to_owned())
 }
 
-/// Returns whether the answer was yes.
-fn ask(text: &str, style: MESSAGEBOX_STYLE) -> bool {
-    // SAFETY: the strings outlive the call.
-    unsafe {
-        MessageBoxW(None, &HSTRING::from(text), w!("rs-shell"), style | MB_SETFOREGROUND) == IDYES
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     #[test]

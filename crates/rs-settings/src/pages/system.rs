@@ -678,20 +678,14 @@ const ZERO: &str = "{00000000-0000-0000-0000-000000000000}";
 const CONHOST: &str = "{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}";
 
 pub fn developer_rows() -> Vec<Row> {
-    let files = Config::load().unwrap_or_default().files;
-    let own = |row: Row, on: bool, key: &'static str| {
-        row.switch(on, move |on| sys::set_own("files", key, on))
-    };
     let policy = Hive::User.text(POWERSHELL, "ExecutionPolicy").unwrap_or_default();
     let terminal = Hive::User.text(CONSOLE, "DelegationTerminal").unwrap_or_else(|| ZERO.into());
     let terminal = TERMINALS.iter().position(|(.., id)| id.eq_ignore_ascii_case(&terminal));
     vec![
-        own(
-            Row::new('\u{E8B7}', "Show file extensions").group("Files"),
-            files.show_extensions,
-            "show_extensions",
-        ),
-        own(Row::new('\u{E7B3}', "Show hidden files"), files.show_hidden, "show_hidden"),
+        Row::new('\u{E8B7}', "Files")
+            .group("Files")
+            .about("Extensions, hidden files, sizes of folders")
+            .go(Page::Files),
         Flag::machine(r"SYSTEM\CurrentControlSet\Control\FileSystem", "LongPathsEnabled").row(
             Row::new('\u{E8E5}', "Long paths")
                 .about("More than 260 letters, for programs that can"),
