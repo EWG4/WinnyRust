@@ -50,7 +50,8 @@ fn arguments(arguments: Vec<String>) -> Start {
             return Start { tab, place, ..Start::default() };
         }
         ["--select", file] => {
-            let file = PathBuf::from(file);
+            // Other programs also write paths with the other slash, which the shell does not know.
+            let file = PathBuf::from(file.replace('/', r"\"));
             let folder = file.parent().filter(|folder| folder.is_dir());
             (folder.map_or(Location::Home, |folder| Location::Folder(folder.into())), vec![file])
         }
@@ -89,5 +90,7 @@ mod tests {
         let (folder, reveal) = parse(&["--select", r"C:\Windows\explorer.exe"]);
         assert_eq!(folder, Location::Folder(r"C:\Windows".into()));
         assert_eq!(reveal, [PathBuf::from(r"C:\Windows\explorer.exe")]);
+        let (_, reveal) = parse(&["--select", "C:/Windows/explorer.exe"]);
+        assert_eq!(reveal[0].as_os_str(), r"C:\Windows\explorer.exe");
     }
 }

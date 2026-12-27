@@ -372,6 +372,8 @@ pub enum NetworkId {
     Disconnect,
     Password,
     Quick,
+    /// Which programs use it.
+    Users,
     Settings,
 }
 
@@ -430,7 +432,7 @@ impl NetworkCard {
         } else {
             0.0
         };
-        56.0 + adapters + wifi + 48.0
+        56.0 + adapters + wifi + 40.0 + 48.0
     }
 
     fn draw_adapter(&self, p: &mut Painter<'_, NetworkId>, adapter: &Adapter, y: f32) {
@@ -548,12 +550,28 @@ impl View for NetworkCard {
         if let Some(wifi) = &self.wifi {
             self.draw_wifi(p, wifi, y);
         }
+        let area = p.area();
+        let row = rect(8.0, area.h - 86.0, area.w - 16.0, 36.0);
+        p.button(row, 14.0, NetworkId::Users);
+        p.glyph(rect(row.x + 8.0, row.y, 24.0, row.h), '\u{E9D9}', 15.0, theme::text());
+        let text = "Who uses the network?";
+        p.label(row.skip_left(40.0), text, theme::BODY, theme::text(), Align::Left);
         footer(p, "Network settings", NetworkId::Settings);
     }
 
     fn input(&self, hwnd: HWND, input: Input<NetworkId>) {
         let Input::Click { id, .. } = input else { return };
         match id {
+            NetworkId::Users => {
+                crate::actions::share_foreground_right();
+                let program = rs_ui::shell::task_manager();
+                // That of Windows cannot be told what to show.
+                let arguments = if program.ends_with("rs-tasks.exe") { "--network" } else { "" };
+                if let Err(error) = rs_ui::shell::launch_with(&program, arguments) {
+                    tracing::warn!(%error, "no task manager");
+                }
+                self.owner.dismiss();
+            }
             NetworkId::Settings => {
                 self.owner.launch("ms-settings:network");
                 self.owner.dismiss();

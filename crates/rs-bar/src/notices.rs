@@ -105,10 +105,29 @@ impl Notices {
         self.unseen.set(0);
     }
 
+    /// The last notice of each sender with its icon, the newest first.
+    pub fn senders(&self, most: usize) -> Vec<(u64, Option<Icon>)> {
+        let list = self.list.borrow();
+        let mut known: Vec<&str> = Vec::new();
+        let mut senders = Vec::new();
+        for notice in list.iter() {
+            if !known.contains(&notice.sender.as_str()) && senders.len() < most {
+                known.push(&notice.sender);
+                // Our own may have a picture of what was on the screen.
+                let icon = notice.icon.clone().filter(|_| notice.sender != OWN);
+                senders.push((notice.id, icon));
+            }
+        }
+        senders
+    }
+
     pub fn unseen(&self) -> usize {
         self.unseen.get()
     }
 }
+
+/// The sender of what rs-shell itself has to say.
+pub const OWN: &str = "rs-shell";
 
 const SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
 

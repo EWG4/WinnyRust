@@ -72,6 +72,7 @@ use crate::{
     media::{self, Key, Playing},
     monitors,
     notices::{self, List, Notice, Notices, Open, Ring, Toast},
+    orbit::{self, Orbit},
     preview::{Action, Preview, PreviewWindow},
     quick::{Level, Quick},
     screen::Colors,
@@ -136,6 +137,7 @@ const DEVICE_TIMER: usize = 18;
 const PEEK_TIMER: usize = 19;
 const DISPLAY_TIMER: usize = 20;
 const SPACE_TIMER: usize = 21;
+const IDLE_TIMER: usize = 22;
 const SPACE_INTERVAL: u32 = 700;
 /// Until Windows has decided whether a new device works, in milliseconds.
 const DEVICE_DELAY: u32 = 1500;
@@ -235,6 +237,7 @@ struct App {
     /// Of the slideshow on the desktop.
     turn: Cell<u64>,
     notices: Rc<Notices>,
+    orbit: Orbit,
     /// The newest last, which is next to the bar.
     toasts: RefCell<Vec<Shown>>,
     /// The number of the last notification of an app that was seen.
@@ -458,6 +461,7 @@ pub fn run(config: Config, mode: RunMode, pipe: &str) -> anyhow::Result<()> {
         colors: Colors::default(),
         turn,
         notices: Rc::default(),
+        orbit: Orbit::new(),
         toasts: RefCell::default(),
         ringing: Cell::new(None),
         devices: RefCell::default(),
@@ -497,8 +501,8 @@ pub fn run(config: Config, mode: RunMode, pipe: &str) -> anyhow::Result<()> {
     if mode == RunMode::Shell {
         app.devices.replace(Some(sounds::Devices::listen(hwnd)));
         hotkeys::register(hwnd);
+        app.watch_idle(hwnd);
         actions::hide_minimized(hwnd, &app.windows.borrow());
-        genie::start();
         let bars = Rc::downgrade(&app);
         genie::set_finder(move |window| bars.upgrade()?.place_of(window));
         // Left behind by a bar that ended without a word.
@@ -693,6 +697,7 @@ impl App {
                     }
                 }
                 SPACE_TIMER => self.go_on_opening(hwnd),
+                IDLE_TIMER => self.watch_idle(hwnd),
                 TYPE_TIMER => {
                     stop_timer(hwnd, TYPE_TIMER);
                     match self.typing.take() {
@@ -724,6 +729,15 @@ impl App {
                 return Some(self.answer_place(l));
             }
             _ if msg == self.shell_hook => self.on_shell_hook(w.0 as u32, l.0),
+            _ if msg == self.orbit.message => match w.0 {
+                1 => {
+                    self.orbit.opened(HWND(l.0 as *mut _));
+                    self.orbit.show(&self.notices, hwnd);
+                }
+                // Its icons were clicked.
+                2 => self.shortcut(hwnd, Shortcut::Panel(Panel::Notices)),
+                _ => {}
+            },
             _ if msg == self.taskbar_created
                 && self.mode == RunMode::DryRun
                 && !self.announcing.get() =>
@@ -805,6 +819,40 @@ impl App {
         for bar in self.bars() {
             let model = self.model_for(&bar.monitor, active);
             bar.set_model(model);
+        }
+        self.orbit.show(&self.notices, self.owner.app);
+    }
+
+    /// Opens the solar system when nobody has used the computer for as long as the user wants.
+    fn watch_idle(&self, hwnd: HWND) {
+        const AGAIN: Duration = Duration::from_secs(60);
+        let minutes = self.config.borrow().orbit.after_minutes;
+        if minutes == 0 || self.mode != RunMode::Shell {
+            return stop_timer(hwnd, IDLE_TIMER);
+        }
+        let wanted = Duration::from_secs(u64::from(minutes.min(24 * 60)) * 60);
+        let left = wanted.saturating_sub(orbit::idle());
+        if left.is_zero() {
+            let covered = self.bars.borrow().iter().any(|bar| bar.yielded_to.get().is_some());
+            if !covered && !self.orbit.is_open() && !orbit::is_screen_needed() {
+                self.open_orbit(true);
+            }
+        }
+        let wait = if left.is_zero() { AGAIN } else { left + Duration::from_millis(200) };
+        set_timer(hwnd, IDLE_TIMER, wait.as_millis() as u32);
+    }
+
+    fn open_orbit(&self, rests: bool) {
+        if self.orbit.is_open() {
+            return self.orbit.close();
+        }
+        let Some(program) = shell::solar_system() else {
+            return tracing::warn!("rs-orbit.exe is missing");
+        };
+        actions::share_foreground_right();
+        let arguments = if rests { "--rest" } else { "" };
+        if let Err(error) = shell::launch_with(&program, arguments) {
+            tracing::warn!(%error, "the solar system did not open");
         }
     }
 
@@ -2215,6 +2263,11 @@ impl App {
             Shortcut::NextMonitor => actions::active_to_next_monitor(),
             Shortcut::Launch(what) => self.launch(what.to_owned()),
             Shortcut::Snip => self.start_snip(hwnd),
+            Shortcut::Orbit => {
+                if self.config.borrow().orbit.shortcut {
+                    self.open_orbit(false);
+                }
+            }
             Shortcut::Screenshot => match snip::whole_screen() {
                 Ok(image) => self.keep_picture(hwnd, image),
                 Err(error) => tracing::warn!(%error, "could not take a picture of the screen"),
@@ -2790,6 +2843,7 @@ impl App {
                     theme::announce();
                 }
                 self.request_pins();
+                self.watch_idle(hwnd);
                 // Everything else can change without new windows.
                 let shape = |config: &Config| {
                     let bar = &config.bar;
@@ -2844,8 +2898,8 @@ fn save(section: &str, key: &str, on: bool) {
 fn own_notice(title: &str, text: &str) -> Notice {
     Notice {
         id: 0,
-        sender: "rs-shell".into(),
-        app: "rs-shell".into(),
+        sender: notices::OWN.into(),
+        app: notices::OWN.into(),
         icon: None,
         title: title.to_owned(),
         text: text.to_owned(),

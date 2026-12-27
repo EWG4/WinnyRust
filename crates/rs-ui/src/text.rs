@@ -66,11 +66,11 @@ impl Type {
         self.family != Family::Icons
     }
 
-    pub(crate) fn family_index(self) -> u8 {
+    pub fn family_index(self) -> u8 {
         self.family as u8
     }
 
-    pub(crate) fn weight(self) -> i32 {
+    pub fn weight(self) -> i32 {
         self.weight
     }
 

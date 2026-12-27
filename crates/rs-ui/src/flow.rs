@@ -1,5 +1,9 @@
 //! Pictures that flow into a small place beside them and out of it again: a window into its button
 //! on the taskbar, an app folder into its icon.
+//!
+//! Every frame is drawn from one picture, a row at a time and with a few threads if it is large.
+//! That takes about a millisecond for a whole screen, so it keeps up with fast monitors. Drawing it
+//! as strips of a DWM thumbnail looks simpler, but Windows needs 25 ms for 120 of them.
 
 use std::{
     rc::Rc,
@@ -9,7 +13,7 @@ use std::{
 
 use rs_ipc::config::{Edge, Movement};
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Dwm::DwmFlush,
     UI::WindowsAndMessaging::{
         SW_SHOWNOACTIVATE, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -23,11 +27,16 @@ use crate::{
     window::{Window, WindowHandler, WindowOptions},
 };
 
-/// How thick a strip is, in pixels. Thinner ones make smoother sides.
-const STRIP: i32 = 5;
-const MOST_STRIPS: i32 = 120;
 /// What is left of the size when a picture shrinks.
 const SMALL: f32 = 0.12;
+/// Below this many pixels, more threads only cost time.
+const LARGE: usize = 250_000;
+const THREADS: usize = 8;
+/// The last picture stays until the window itself is there, but not longer than this.
+const PATIENCE: Duration = Duration::from_millis(600);
+/// From then on a program has this long to draw itself, and the picture fades over it.
+const OVERLAP: Duration = Duration::from_millis(60);
+const FADE: Duration = Duration::from_millis(110);
 
 /// The way of a rectangle into a small one beside it. Seen from there: `depth` grows towards it,
 /// `side` runs along it.
@@ -36,7 +45,7 @@ pub struct Path {
     edge: Edge,
     depth: (f32, f32),
     side: (f32, f32),
-    /// Depth of the button, and its two sides.
+    /// Depth of the button, and the two sides of the opening.
     goal: f32,
     mouth: (f32, f32),
 }
@@ -63,7 +72,8 @@ impl Path {
             }
         };
         let ((depth, side), (into, across)) = (turn(window), turn(button));
-        let (middle, half) = ((across.0 + across.1) / 2.0, (across.1 - across.0) * 0.4);
+        // Almost a point, so that it begins and ends like the tip of an arrow.
+        let (middle, half) = ((across.0 + across.1) / 2.0, (across.1 - across.0) * 0.05);
         Self {
             movement,
             edge,
@@ -76,37 +86,29 @@ impl Path {
 
     pub fn length(&self, out: bool) -> Duration {
         Duration::from_millis(match (self.movement, out) {
-            (Movement::Flow, false) => 380,
+            (Movement::Flow, false) => 360,
             (Movement::Flow, true) => 320,
             _ if out => 190,
             _ => 220,
         })
     }
 
-    pub fn strips(&self) -> i32 {
+    /// From 1 to 0.
+    fn opacity(&self, time: f32) -> f32 {
         match self.movement {
-            Movement::Flow => ((self.depth.1 - self.depth.0) as i32 / STRIP).clamp(12, MOST_STRIPS),
-            _ => 1,
-        }
-    }
-
-    /// From 1 to 0. The end is only a hint: a sharp thing that rushes into a point is hard on the
-    /// eyes.
-    pub fn opacity(&self, time: f32) -> f32 {
-        match self.movement {
-            Movement::Flow => 1.0 - ease((time - 0.5) / 0.48),
+            Movement::Flow => 1.0 - ease((time - 0.78) / 0.22),
             _ => 1.0 - ease(time / 0.85),
         }
     }
 
     /// Both ends of the picture. The near one goes ahead and the far one follows, so the picture
-    /// becomes shorter instead of rushing by.
+    /// is drawn out between them instead of rushing by.
     fn ends(&self, time: f32) -> (f32, f32) {
         let (far, near) = self.depth;
         match self.movement {
             Movement::Flow => (
-                mix(far, self.goal, ease((time - 0.12) / 0.88)),
-                mix(near, self.goal, ease(time / 0.8)),
+                mix(far, self.goal, ease((time - 0.22) / 0.78)),
+                mix(near, self.goal, ease(time / 0.66)),
             ),
             _ => {
                 let half = (near - far) * SMALL / 2.0;
@@ -128,7 +130,7 @@ impl Path {
                     // The window lies below the bar. It only shrinks.
                     ease(time)
                 };
-                (self.mouth, ease(time / 0.7) * bend)
+                (self.mouth, ease(time / 0.6) * bend)
             }
             _ => {
                 let middle = (self.mouth.0 + self.mouth.1) / 2.0;
@@ -139,61 +141,61 @@ impl Path {
         (mix(self.side.0, mouth.0, share), mix(self.side.1, mouth.1, share))
     }
 
-    /// Where a strip is on the screen. 0 is the window, 1 is all of it inside the button.
-    pub fn strip(&self, index: i32, count: i32, time: f32) -> Option<RECT> {
+    /// What is on each line across the way, counted from `start` on the screen: the share of the
+    /// picture from its top or left, and where it begins and ends.
+    fn lines(&self, start: i32, count: usize, time: f32) -> Vec<Option<(f32, f32, f32)>> {
         let ends = self.ends(time);
-        let at = |index: i32| mix(ends.0, ends.1, index as f32 / count as f32);
-        let (far, near) = (at(index), at(index + 1));
-        let side = self.sides((far + near) / 2.0, time);
-        let (far, near) = (far.round() as i32, near.round() as i32);
-        let (left, right) = (side.0.round() as i32, side.1.round() as i32);
-        if near <= far || right <= left {
-            return None;
-        }
-        Some(match self.edge {
-            Edge::Bottom => RECT { left, top: far, right, bottom: near },
-            Edge::Top => RECT { left, top: -near, right, bottom: -far },
-            Edge::Right => RECT { left: far, top: left, right: near, bottom: right },
-            Edge::Left => RECT { left: -near, top: left, right: -far, bottom: right },
-        })
-    }
-
-    /// What is at a depth: the share of the picture from the far end, and the two sides.
-    fn line(&self, depth: f32, ends: (f32, f32), time: f32) -> Option<(f32, f32, f32)> {
-        let share = (depth - ends.0) / (ends.1 - ends.0);
-        if !(0.0..1.0).contains(&share) {
-            return None;
-        }
-        let sides = self.sides(depth, time);
-        Some((share, sides.0, sides.1))
-    }
-
-    /// The part of the picture on a strip.
-    pub fn slice(&self, index: i32, count: i32, size: SIZE) -> RECT {
-        let part = |index: i32, length: i32| {
-            (f64::from(length) * f64::from(index) / f64::from(count)).round() as i32
+        let backwards = matches!(self.edge, Edge::Top | Edge::Left);
+        let line = |index: usize| {
+            let at = start as f32 + index as f32 + 0.5;
+            let depth = if backwards { -at } else { at };
+            let share = (depth - ends.0) / (ends.1 - ends.0);
+            if !(0.0..1.0).contains(&share) {
+                return None;
+            }
+            let (near, far) = self.sides(depth, time);
+            Some((if backwards { 1.0 - share } else { share }, near, far))
         };
-        let (cx, cy) = (size.cx, size.cy);
-        match self.edge {
-            Edge::Bottom => {
-                RECT { left: 0, top: part(index, cy), right: cx, bottom: part(index + 1, cy) }
+        (0..count).map(line).collect()
+    }
+
+    fn draw(&self, picture: &Picture, time: f32, corner: POINT, to: &mut Surface) {
+        let (width, height) = to.size();
+        let upright = matches!(self.edge, Edge::Top | Edge::Bottom);
+        let lines = if upright {
+            self.lines(corner.y, height, time)
+        } else {
+            self.lines(corner.x, width, time)
+        };
+        let pixels = to.pixels();
+        let row = |y: usize, row: &mut [u32]| {
+            row.fill(0);
+            if upright {
+                picture.across(row, lines[y], corner.x as f32);
+            } else {
+                picture.along(row, &lines, corner.y as f32 + y as f32 + 0.5);
             }
-            Edge::Top => RECT {
-                left: 0,
-                top: cy - part(index + 1, cy),
-                right: cx,
-                bottom: cy - part(index, cy),
-            },
-            Edge::Right => {
-                RECT { left: part(index, cx), top: 0, right: part(index + 1, cx), bottom: cy }
+        };
+        let threads = if pixels.len() < LARGE {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |count| count.get().min(THREADS))
+        };
+        let band = height.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (index, part) in pixels.chunks_mut(band * width).enumerate() {
+                let mut work = move || {
+                    for (y, line) in part.chunks_exact_mut(width).enumerate() {
+                        row(index * band + y, line);
+                    }
+                };
+                if threads == 1 {
+                    work();
+                } else {
+                    scope.spawn(work);
+                }
             }
-            Edge::Left => RECT {
-                left: cx - part(index + 1, cx),
-                top: 0,
-                right: cx - part(index, cx),
-                bottom: cy,
-            },
-        }
+        });
     }
 }
 
@@ -203,6 +205,69 @@ pub struct Picture {
     pub width: usize,
     /// Premultiplied `0xAARRGGBB`.
     pub pixels: Vec<u32>,
+}
+
+impl Picture {
+    fn height(&self) -> usize {
+        self.pixels.len() / self.width
+    }
+
+    /// One row of the picture, squeezed between two sides.
+    fn across(&self, to: &mut [u32], line: Option<(f32, f32, f32)>, side: f32) {
+        let Some((share, near, far)) = line else { return };
+        let (above, below, down) = neighbours(share * self.height() as f32, self.height());
+        let above = &self.pixels[above * self.width..][..self.width];
+        let below = &self.pixels[below * self.width..][..self.width];
+        let from = ((near - side).round().max(0.0) as usize).min(to.len());
+        let end = ((far - side).round().max(0.0) as usize).min(to.len());
+        let step = self.width as f32 / (far - near).max(1.0);
+        let most = (self.width as i64 - 1) << 16;
+        // In 1/65536 of a pixel.
+        let mut at = (((from as f32 + 0.5 + side - near) * step - 0.5) * 65536.0) as i64;
+        let step = (step * 65536.0) as i64;
+        for pixel in &mut to[from.min(end)..end] {
+            let x = at.clamp(0, most);
+            let (left, on) = ((x >> 16) as usize, (x >> 8 & 255) as u32);
+            let right = (left + 1).min(self.width - 1);
+            let upper = blend(above[left], above[right], on);
+            let lower = blend(below[left], below[right], on);
+            *pixel = blend(upper, lower, down);
+            at += step;
+        }
+    }
+
+    /// The same if the picture goes to the side: every column has its own height.
+    fn along(&self, to: &mut [u32], lines: &[Option<(f32, f32, f32)>], y: f32) {
+        let height = self.height();
+        for (pixel, line) in to.iter_mut().zip(lines) {
+            let Some((share, near, far)) = *line else { continue };
+            if y < near || y >= far {
+                continue;
+            }
+            let (left, right, on) = neighbours(share * self.width as f32, self.width);
+            let (above, below, down) =
+                neighbours((y - near) / (far - near) * height as f32, height);
+            let at = |x: usize, y: usize| self.pixels[y * self.width + x];
+            let upper = blend(at(left, above), at(right, above), on);
+            let lower = blend(at(left, below), at(right, below), on);
+            *pixel = blend(upper, lower, down);
+        }
+    }
+}
+
+/// The two pixels around a place, and how far it is on the way to the second, up to 256.
+fn neighbours(at: f32, count: usize) -> (usize, usize, u32) {
+    let at = ((at - 0.5) * 256.0).round().clamp(0.0, (count as f32 - 1.0) * 256.0) as usize;
+    let first = at >> 8;
+    (first, (first + 1).min(count - 1), (at & 255) as u32)
+}
+
+#[inline]
+fn blend(a: u32, b: u32, share: u32) -> u32 {
+    let half = |a: u32, b: u32| {
+        ((a & 0x00ff_00ff) * (256 - share) + (b & 0x00ff_00ff) * share) >> 8 & 0x00ff_00ff
+    };
+    half(a, b) | half(a >> 8, b >> 8) << 8
 }
 
 struct Nothing;
@@ -231,9 +296,9 @@ pub fn play(
     }
     let (sender, ready) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("flow".into()).spawn(move || {
-        if let Err(error) =
-            flow(&picture, Path::new(picture.place, icon, edge, movement), icon, out, &sender, then)
-        {
+        let path = Path::new(picture.place, icon, edge, movement);
+        let begun = move || _ = sender.send(());
+        if let Err(error) = run(&picture, &path, icon, out, begun, then, None) {
             tracing::warn!(%error, "a movement ended early");
         }
     });
@@ -244,214 +309,167 @@ pub fn play(
     let _ = ready.recv_timeout(Duration::from_millis(80));
 }
 
-fn flow(
+/// The same on this thread. `begun` is called when the first frame is on the screen, and `then`
+/// in any case. The window of another program is on the screen as soon as `there` says so. Without
+/// it, `then` has shown the same picture already.
+pub fn run(
     picture: &Picture,
-    path: Path,
+    path: &Path,
     icon: RECT,
     out: bool,
-    sender: &mpsc::Sender<()>,
+    begun: impl FnOnce(),
     then: impl FnOnce(),
+    there: Option<&dyn Fn() -> bool>,
 ) -> windows::core::Result<()> {
-    let run = || -> windows::core::Result<Window> {
-        let place = picture.place;
-        let whole = RECT {
-            left: place.left.min(icon.left),
-            top: place.top.min(icon.top),
-            right: place.right.max(icon.right),
-            bottom: place.bottom.max(icon.bottom),
-        };
-        let stage = Window::create(
-            &WindowOptions {
-                class: "rs-flow",
-                title: "",
-                style: WS_POPUP,
-                ex_style: WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE,
-                rect: whole,
-            },
-            Rc::new(Nothing),
-        )?;
-        let (width, height) = (whole.right - whole.left, whole.bottom - whole.top);
-        let mut surface = Surface::new(width as usize, height as usize)?;
-        let corner = POINT { x: whole.left, y: whole.top };
-        let mut start: Option<Instant> = None;
-        loop {
-            let passed = start.map_or(0.0, |start| start.elapsed().as_secs_f32());
-            let time = (passed / path.length(out).as_secs_f32()).min(1.0);
-            let at = if out { 1.0 - time } else { time };
-            path.draw(picture, at, corner, &mut surface);
-            surface.show(stage.hwnd(), corner, (path.opacity(at) * 255.0) as u8)?;
-            if start.is_none() {
-                // SAFETY: our own live window.
-                let _ = unsafe { ShowWindow(stage.hwnd(), SW_SHOWNOACTIVATE) };
-            }
-            // SAFETY: no arguments. Waits for the next frame of the screen.
-            if unsafe { DwmFlush() }.is_err() {
-                std::thread::sleep(Duration::from_millis(8));
-            }
-            if start.is_none() {
-                let _ = sender.send(());
-                start = Some(Instant::now());
-            }
-            if time >= 1.0 {
-                return Ok(stage);
-            }
-        }
-    };
-    let result = run();
+    let stage = frames(picture, path, icon, out, begun);
     then();
-    let stage = result?;
-    if out {
-        // Until the window itself is there.
-        std::thread::sleep(Duration::from_millis(50));
+    let (stage, surface, corner) = stage?;
+    if !out {
+        return Ok(());
     }
-    drop(stage);
+    let Some(there) = there else {
+        // Both have a shadow, which must not be seen twice for long.
+        next_frame();
+        return Ok(());
+    };
+    let waiting = Instant::now();
+    while !there() && waiting.elapsed() < PATIENCE {
+        next_frame();
+    }
+    tracing::debug!(waited = ?waiting.elapsed(), "the window is there");
+    std::thread::sleep(OVERLAP);
+    let fading = Instant::now();
+    while fading.elapsed() < FADE {
+        let left = 1.0 - fading.elapsed().as_secs_f32() / FADE.as_secs_f32();
+        surface.show(stage.hwnd(), corner, (left.max(0.0) * 255.0) as u8)?;
+        next_frame();
+    }
     Ok(())
 }
 
-impl Path {
-    fn draw(&self, picture: &Picture, time: f32, corner: POINT, to: &mut Surface) {
-        let (width, height) = to.size();
-        let (wide, high) = (picture.width, picture.pixels.len() / picture.width);
-        let pixels = to.pixels();
-        pixels.fill(0);
-        let vertical = matches!(self.edge, Edge::Top | Edge::Bottom);
-        let (lines, across) = if vertical { (height, width) } else { (width, height) };
-        let start = if vertical { corner.y } else { corner.x } as f32;
-        let side = if vertical { corner.x } else { corner.y } as f32;
-        let ends = self.ends(time);
-        let backwards = matches!(self.edge, Edge::Top | Edge::Left);
-        for line in 0..lines {
-            let at = start + line as f32 + 0.5;
-            let Some((share, near, far)) = self.line(if backwards { -at } else { at }, ends, time)
-            else {
-                continue;
-            };
-            let share = if backwards { 1.0 - share } else { share };
-            let (depth, length) = if vertical { (high, wide) } else { (wide, high) };
-            let deep = (share * depth as f32 - 0.5).clamp(0.0, depth as f32 - 1.0);
-            let from = ((near - side).ceil().max(0.0) as usize).min(across);
-            let to = ((far - side).floor().max(0.0) as usize).min(across);
-            let step = length as f32 / (far - near).max(1.0);
-            for cross in from..to {
-                let along = (cross as f32 + 0.5 + side - near) * step - 0.5;
-                let along = along.clamp(0.0, length as f32 - 1.0);
-                let (x, y) = if vertical { (along, deep) } else { (deep, along) };
-                let place = if vertical { line * width + cross } else { cross * width + line };
-                pixels[place] = sample(&picture.pixels, wide, high, x, y);
-            }
-        }
+fn next_frame() {
+    // SAFETY: no arguments. Waits for the next frame of the screen.
+    if unsafe { DwmFlush() }.is_err() {
+        std::thread::sleep(Duration::from_millis(8));
     }
 }
 
-/// Between four pixels.
-fn sample(pixels: &[u32], width: usize, height: usize, x: f32, y: f32) -> u32 {
-    let (x, y) = ((x * 256.0).round() as u32, (y * 256.0).round() as u32);
-    let (left, top) = ((x >> 8) as usize, (y >> 8) as usize);
-    let (right, below) = ((left + 1).min(width - 1), (top + 1).min(height - 1));
-    let (fx, fy) = (x & 255, y & 255);
-    let blend = |a: u32, b: u32, f: u32| {
-        let half = |a: u32, b: u32| {
-            ((a & 0x00ff_00ff) * (256 - f) + (b & 0x00ff_00ff) * f) >> 8 & 0x00ff_00ff
-        };
-        half(a, b) | half(a >> 8, b >> 8) << 8
+fn frames(
+    picture: &Picture,
+    path: &Path,
+    icon: RECT,
+    out: bool,
+    begun: impl FnOnce(),
+) -> windows::core::Result<(Window, Surface, POINT)> {
+    let place = picture.place;
+    let whole = RECT {
+        left: place.left.min(icon.left),
+        top: place.top.min(icon.top),
+        right: place.right.max(icon.right),
+        bottom: place.bottom.max(icon.bottom),
     };
-    let upper = blend(pixels[top * width + left], pixels[top * width + right], fx);
-    let lower = blend(pixels[below * width + left], pixels[below * width + right], fx);
-    blend(upper, lower, fy)
+    let options = WindowOptions {
+        class: "rs-flow",
+        title: "",
+        style: WS_POPUP,
+        ex_style: WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE,
+        rect: whole,
+    };
+    let stage = Window::create(&options, Rc::new(Nothing))?;
+    let (width, height) = (whole.right - whole.left, whole.bottom - whole.top);
+    let mut surface = Surface::new(width as usize, height as usize)?;
+    let corner = POINT { x: whole.left, y: whole.top };
+    let mut begun = Some(begun);
+    let mut start: Option<Instant> = None;
+    let (mut count, mut slowest) = (0u32, Duration::ZERO);
+    loop {
+        let passed = start.map_or(0.0, |start| start.elapsed().as_secs_f32());
+        let time = (passed / path.length(out).as_secs_f32()).min(1.0);
+        let at = if out { 1.0 - time } else { time };
+        let drawing = Instant::now();
+        path.draw(picture, at, corner, &mut surface);
+        surface.show(stage.hwnd(), corner, (path.opacity(at) * 255.0) as u8)?;
+        (count, slowest) = (count + 1, slowest.max(drawing.elapsed()));
+        if start.is_none() {
+            // SAFETY: our own live window.
+            let _ = unsafe { ShowWindow(stage.hwnd(), SW_SHOWNOACTIVATE) };
+        }
+        next_frame();
+        if let Some(begun) = begun.take() {
+            begun();
+            start = Some(Instant::now());
+        }
+        if time >= 1.0 {
+            tracing::debug!(count, ?slowest, width, height, "frames of a movement");
+            return Ok((stage, surface, corner));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const STRIPS: i32 = 40;
-    const WINDOW: RECT = RECT { left: 500, top: 200, right: 1200, bottom: 650 };
+    const PLACE: RECT = RECT { left: 100, top: 40, right: 164, bottom: 90 };
+    const ICONS: [(Edge, RECT); 4] = [
+        (Edge::Left, RECT { left: 10, top: 50, right: 50, bottom: 90 }),
+        (Edge::Right, RECT { left: 200, top: 50, right: 240, bottom: 90 }),
+        (Edge::Top, RECT { left: 110, top: 0, right: 150, bottom: 30 }),
+        (Edge::Bottom, RECT { left: 110, top: 100, right: 150, bottom: 140 }),
+    ];
 
-    fn bounds(path: &Path, time: f32) -> Option<RECT> {
-        (0..STRIPS).filter_map(|index| path.strip(index, STRIPS, time)).reduce(|a, b| RECT {
-            left: a.left.min(b.left),
-            top: a.top.min(b.top),
-            right: a.right.max(b.right),
-            bottom: a.bottom.max(b.bottom),
-        })
+    fn picture() -> Picture {
+        let pixels = (0..64 * 50).map(|index| 0xff00_0000 | index).collect();
+        Picture { place: PLACE, width: 64, pixels }
     }
 
     #[test]
-    fn it_starts_as_the_window_and_ends_in_the_button() {
-        for (edge, button) in [
-            (Edge::Bottom, RECT { left: 900, top: 1030, right: 940, bottom: 1070 }),
-            (Edge::Top, RECT { left: 900, top: 4, right: 940, bottom: 44 }),
-            (Edge::Left, RECT { left: 4, top: 500, right: 44, bottom: 540 }),
-            (Edge::Right, RECT { left: 1876, top: 500, right: 1916, bottom: 540 }),
-        ] {
-            let path = Path::new(WINDOW, button, edge, Movement::Flow);
-            assert_eq!(bounds(&path, 0.0), Some(WINDOW), "{edge:?}");
-            assert_eq!(bounds(&path, 1.0), None, "{edge:?}");
-            assert!(path.opacity(0.0) == 1.0 && path.opacity(1.0) == 0.0);
-            let shrinks = Path::new(WINDOW, button, edge, Movement::Shrink);
-            assert_eq!(shrinks.strip(0, 1, 0.0), Some(WINDOW), "{edge:?}");
-            let small = shrinks.strip(0, 1, 1.0).unwrap();
-            assert_eq!((small.right - small.left, small.bottom - small.top), (84, 54));
-            let late = bounds(&path, 0.93).unwrap();
-            let middle = ((late.left + late.right) / 2, (late.top + late.bottom) / 2);
-            assert!((middle.0 - 920).abs() < 1000 && (middle.1 - 540).abs() < 540);
-            // No gap between two strips at any time.
-            for time in [0.1, 0.4, 0.7] {
-                let strips: Vec<RECT> =
-                    (0..STRIPS).filter_map(|index| path.strip(index, STRIPS, time)).collect();
-                assert!(strips.windows(2).all(|pair| match edge {
-                    Edge::Bottom => pair[0].bottom == pair[1].top,
-                    Edge::Top => pair[0].top == pair[1].bottom,
-                    Edge::Right => pair[0].right == pair[1].left,
-                    Edge::Left => pair[0].left == pair[1].right,
-                }));
+    fn it_starts_as_the_picture_and_ends_as_nothing() {
+        let corner = POINT { x: PLACE.left, y: PLACE.top };
+        for movement in [Movement::Flow, Movement::Shrink] {
+            for (edge, icon) in ICONS {
+                let path = Path::new(PLACE, icon, edge, movement);
+                let mut surface = Surface::new(64, 50).unwrap();
+                path.draw(&picture(), 0.0, corner, &mut surface);
+                assert!(surface.pixels() == picture().pixels, "{edge:?} {movement:?}");
+                assert!(path.opacity(0.0) == 1.0 && path.opacity(1.0) == 0.0);
             }
         }
     }
 
     #[test]
-    fn the_first_frame_is_the_picture_itself() {
-        let place = RECT { left: 100, top: 40, right: 164, bottom: 90 };
-        let pixels: Vec<u32> = (0..64 * 50).map(|index| 0xff00_0000 | index).collect();
-        let picture = Picture { place, width: 64, pixels: pixels.clone() };
-        for (edge, icon) in [
-            (Edge::Left, RECT { left: 10, top: 50, right: 50, bottom: 90 }),
-            (Edge::Right, RECT { left: 200, top: 50, right: 240, bottom: 90 }),
-            (Edge::Top, RECT { left: 110, top: 0, right: 150, bottom: 30 }),
-        ] {
-            let path = Path::new(place, icon, edge, Movement::Flow);
-            let mut surface = Surface::new(64, 50).unwrap();
-            path.draw(&picture, 0.0, POINT { x: 100, y: 40 }, &mut surface);
-            assert!(surface.pixels() == pixels, "{edge:?}");
-            path.draw(&picture, 1.0, POINT { x: 100, y: 40 }, &mut surface);
-            assert!(surface.pixels().iter().all(|pixel| *pixel == 0), "{edge:?}");
+    fn it_is_pointed_at_the_icon() {
+        let place = RECT { left: 100, top: 0, right: 500, bottom: 400 };
+        let icon = RECT { left: 20, top: 180, right: 60, bottom: 220 };
+        let path = Path::new(place, icon, Edge::Left, Movement::Flow);
+        // Coming out: first a tip, then more and more of it.
+        for time in [0.8, 0.7, 0.62] {
+            let lines = path.lines(0, 500, time);
+            let sizes: Vec<f32> = lines.iter().flatten().map(|(_, near, far)| far - near).collect();
+            assert!(sizes.len() > 20 && sizes[0] < 8.0, "a tip at the icon: {time}");
+            assert!(sizes.windows(2).all(|pair| pair[0] <= pair[1] + 0.01), "and never a box");
+            assert!(sizes[sizes.len() - 1] > 2.0 * sizes[0]);
         }
     }
 
     #[test]
-    fn the_picture_is_whole() {
-        let button = RECT { left: 900, top: 4, right: 940, bottom: 44 };
-        let size = SIZE { cx: 700, cy: 451 };
-        for edge in [Edge::Bottom, Edge::Top, Edge::Left, Edge::Right] {
-            let path = Path::new(WINDOW, button, edge, Movement::Flow);
-            let area: i32 = (0..STRIPS)
-                .map(|index| path.slice(index, STRIPS, size))
-                .map(|slice| (slice.right - slice.left) * (slice.bottom - slice.top))
-                .sum();
-            assert_eq!(area, 700 * 451, "{edge:?}");
+    fn many_threads_draw_the_same() {
+        let place = RECT { left: 0, top: 0, right: 900, bottom: 600 };
+        let pixels: Vec<u32> = (0..900 * 600).map(|i: u32| i.wrapping_mul(2654435761)).collect();
+        let picture = Picture { place, width: 900, pixels };
+        let icon = RECT { left: 400, top: 620, right: 440, bottom: 660 };
+        let path = Path::new(place, icon, Edge::Bottom, Movement::Flow);
+        let mut surface = Surface::new(900, 660).unwrap();
+        path.draw(&picture, 0.4, POINT::default(), &mut surface);
+        let lines = path.lines(0, 660, 0.4);
+        for y in [0, 100, 164, 165, 166, 330, 500, 659] {
+            let mut row = vec![0; 900];
+            picture.across(&mut row, lines[y], 0.0);
+            assert!(surface.pixels()[y * 900..][..900] == row, "{y}");
         }
-    }
-
-    #[test]
-    fn a_window_below_the_bar_shrinks() {
-        let button = RECT { left: 600, top: 230, right: 640, bottom: 250 };
-        let path = Path::new(WINDOW, button, Edge::Bottom, Movement::Flow);
-        assert_eq!(bounds(&path, 0.0), Some(WINDOW));
-        let half = bounds(&path, 0.5).unwrap();
-        assert!(half.right - half.left < 500 && half.bottom - half.top < 300);
     }
 }

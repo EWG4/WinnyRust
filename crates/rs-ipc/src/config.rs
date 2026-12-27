@@ -29,6 +29,52 @@ pub struct Config {
     pub notifications: NotificationConfig,
     pub screen: ScreenConfig,
     pub updates: UpdateConfig,
+    pub orbit: OrbitConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartView {
+    #[default]
+    System,
+    /// Low above the Earth.
+    Earth,
+}
+
+/// The page with the solar system, for a computer that rests.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OrbitConfig {
+    /// What it shows first.
+    pub start: StartView,
+    /// Win+Shift+E, and an entry in the menu of the desktop.
+    pub shortcut: bool,
+    /// Opens after so many minutes without mouse and keyboard. 0: never.
+    pub after_minutes: u32,
+    /// Whoever leaves it has to sign in again.
+    pub lock: bool,
+    /// The weather from open-meteo.com, which gets a rough place, and the orbit of the space
+    /// station from celestrak.org and the clouds of the Earth from NASA, which get nothing.
+    pub online: bool,
+    /// Where the user is. Without it a city in the time zone.
+    pub city: String,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+}
+
+impl Default for OrbitConfig {
+    fn default() -> Self {
+        Self {
+            start: StartView::System,
+            shortcut: true,
+            after_minutes: 0,
+            lock: false,
+            online: false,
+            city: String::new(),
+            latitude: None,
+            longitude: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -457,7 +503,7 @@ impl Default for BarConfig {
             show_seconds: false,
             autohide: false,
             show_search: true,
-            show_widgets: true,
+            show_widgets: false,
             spaces: true,
             show_bell: true,
             show_flashing: true,

@@ -62,6 +62,7 @@ use crate::{
     facts::{Facts, Total},
     grid::{Grid, ROW},
     history::Known,
+    holders::{self, Held, Kind},
     newfiles::Template,
     ops::{self, Clip, Operation, Undo},
     places::{self, Drive, Location, Place},
@@ -77,6 +78,7 @@ use crate::{
 const WM_APP_ANSWER: u32 = WM_APP + 1;
 const WM_APP_CHANGED: u32 = WM_APP + 2;
 const WM_APP_DONE: u32 = WM_APP + 3;
+const WM_APP_CHECKED: u32 = WM_APP + 4;
 const TRANSFER_TIMER: usize = 21;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +176,7 @@ mod tear;
 
 pub use tear::Place as WindowPlace;
 
+type Checked = (Option<Operation>, Option<Held>);
 type Finished = Result<Option<Undo>, String>;
 
 pub struct Files {
@@ -222,6 +225,8 @@ pub struct Files {
     worker: OnceCell<Worker>,
     answers: OnceCell<Receiver<Answer>>,
     finished: (Sender<Finished>, Receiver<Finished>),
+    /// What was looked at before it is moved or deleted, and who has it open.
+    checked: (Sender<Checked>, Receiver<Checked>),
     watch: RefCell<Option<(PathBuf, Watch)>>,
     /// Shown pale until they are pasted.
     pub cut: RefCell<HashSet<PathBuf>>,
@@ -366,6 +371,7 @@ impl Files {
             worker: OnceCell::new(),
             answers: OnceCell::new(),
             finished: mpsc::channel(),
+            checked: mpsc::channel(),
             watch: RefCell::default(),
             cut: RefCell::default(),
             undo: RefCell::default(),
@@ -738,7 +744,123 @@ impl Files {
 
     // Doing things with files.
 
+    /// First looks whether another program has one of the files open. Only then can it be said who.
     fn run_operation(&self, operation: Operation) {
+        if operation.needs().is_empty() {
+            return self.start_operation(operation);
+        }
+        self.look_for_holders(operation, None);
+    }
+
+    /// On a thread of its own. With `held`, its programs are closed before.
+    fn look_for_holders(&self, operation: Operation, held: Option<Held>) {
+        let (sender, target) = (self.checked.0.clone(), self.hwnd.get().0 as isize);
+        self.running.set(self.running.get() + 1);
+        let work = move || {
+            let items = operation.needs();
+            if let Some(held) = held {
+                holders::release(&held, items);
+            }
+            let held = holders::find(items);
+            let _ = sender.send((Some(operation), held));
+            // SAFETY: posting from another thread is allowed; no pointers are passed.
+            let _ = unsafe {
+                PostMessageW(Some(HWND(target as *mut _)), WM_APP_CHECKED, WPARAM(0), LPARAM(0))
+            };
+        };
+        if let Err(error) = std::thread::Builder::new().name("holders".into()).spawn(work) {
+            tracing::error!(%error, "could not start a thread");
+            self.running.set(self.running.get().saturating_sub(1));
+        }
+    }
+
+    fn take_checked(&self) {
+        while let Ok((operation, held)) = self.checked.1.try_recv() {
+            self.running.set(self.running.get().saturating_sub(1));
+            match (operation, held) {
+                (Some(operation), None) => self.start_operation(operation),
+                (Some(operation), Some(held)) => self.ask_about(operation, held),
+                (None, held) => self.tell_holders(held),
+            }
+        }
+    }
+
+    /// Who has it open, and whether to close that.
+    fn ask_about(&self, operation: Operation, held: Held) {
+        let name = held.file.file_name().unwrap_or_default().display().to_string();
+        let can_close = held.holders.iter().any(|holder| holder.kind != Kind::System);
+        let is_hidden = held.holders.iter().any(|holder| holder.kind == Kind::Hidden);
+        let mut names: Vec<&str> = held
+            .holders
+            .iter()
+            .filter(|holder| !can_close || holder.kind != Kind::System)
+            .map(|holder| holder.name.as_str())
+            .collect();
+        names.dedup();
+        let who = match names.as_slice() {
+            [one] => (*one).to_owned(),
+            [one, two] => format!("{one} and {two}"),
+            [one, more @ ..] => format!("{one} and {} others", more.len()),
+            [] => "Another program".to_owned(),
+        };
+        let mut items =
+            vec![Item::new(0, format!("{who} has \u{201c}{name}\u{201d} open")).enabled(false)];
+        if can_close {
+            items.push(if is_hidden {
+                Item::new(1, "End it and go on (unsaved work is lost)").glyph('\u{E711}').danger()
+            } else {
+                Item::new(1, "Close it and go on").glyph('\u{E711}')
+            });
+        }
+        items.push(Item::new(2, "Look again").glyph('\u{E72C}'));
+        items.push(Item::new(3, "Try anyway").glyph('\u{E768}'));
+        items.push(Item::new(4, "Cancel").glyph('\u{E8BB}'));
+        match menu::show(items, cursor(), false) {
+            Some(1) => {
+                self.notice.replace(Some(format!("Waiting for {who} to close")));
+                self.look_for_holders(operation, Some(held));
+            }
+            Some(2) => self.look_for_holders(operation, None),
+            Some(3) => self.start_operation(operation),
+            _ => {}
+        }
+        self.repaint();
+    }
+
+    /// The same as a question from the menu.
+    fn who_has_it(&self) {
+        let items = self.with_tab(Tab::paths);
+        let (sender, target) = (self.checked.0.clone(), self.hwnd.get().0 as isize);
+        self.running.set(self.running.get() + 1);
+        let work = move || {
+            let _ = sender.send((None, holders::find(&items)));
+            // SAFETY: as above.
+            let _ = unsafe {
+                PostMessageW(Some(HWND(target as *mut _)), WM_APP_CHECKED, WPARAM(0), LPARAM(0))
+            };
+        };
+        if let Err(error) = std::thread::Builder::new().name("holders".into()).spawn(work) {
+            tracing::error!(%error, "could not start a thread");
+            self.running.set(self.running.get().saturating_sub(1));
+        }
+    }
+
+    fn tell_holders(&self, held: Option<Held>) {
+        let text = match held {
+            None => "No program keeps it from being moved or deleted".to_owned(),
+            Some(held) => {
+                let name = held.file.file_name().unwrap_or_default().display();
+                let mut names: Vec<&str> =
+                    held.holders.iter().map(|holder| holder.name.as_str()).collect();
+                names.dedup();
+                format!("{name} is open in {}", names.join(", "))
+            }
+        };
+        self.notice.replace(Some(text));
+        self.repaint();
+    }
+
+    fn start_operation(&self, operation: Operation) {
         let (sender, target) = (self.finished.0.clone(), self.hwnd.get().0 as isize);
         self.notice.replace(None);
         self.running.set(self.running.get() + 1);
@@ -1274,6 +1396,7 @@ impl Files {
                 items.push(Item::new(WALLPAPER, "Set as wallpaper").glyph('\u{E771}'));
             }
             items.push(Item::separator());
+            items.push(Item::new(HOLDERS, "Who has it open?").glyph('\u{E716}'));
             items.push(Item::new(PROPERTIES, "Properties").glyph('\u{E90F}').hint("Alt+Enter"));
             items.push(Item::new(MORE, "More options").glyph('\u{E712}'));
             items
@@ -1394,6 +1517,7 @@ impl Files {
             COPY_PATH => self.copy_paths(),
             RENAME => self.start_rename(),
             DELETE => self.delete(false),
+            HOLDERS => self.who_has_it(),
             COMPRESS => self.compress(),
             EXTRACT => self.extract(),
             FAVORITE => {
@@ -2339,6 +2463,7 @@ const EJECT: u32 = 48;
 const FORMAT: u32 = 49;
 const FAVORITE: u32 = 90;
 const FORGET: u32 = 91;
+const HOLDERS: u32 = 92;
 /// One for each of `GROUPS`, `Mode::ALL` and the first templates.
 const GROUP_BY: u32 = 50;
 const VIEW_AS: u32 = 60;
@@ -2417,6 +2542,7 @@ impl View for Files {
             WM_APP_ANSWER => self.take_answers(),
             WM_APP_CHANGED => self.refresh(),
             WM_APP_DONE => self.take_finished(),
+            WM_APP_CHECKED => self.take_checked(),
             WM_COPYDATA => return Some(LRESULT(self.take_tab(l).into())),
             WM_TIMER if w.0 == TRANSFER_TIMER => self.repaint(),
             WM_DEVICECHANGE => {
@@ -2526,6 +2652,17 @@ mod tests {
         for _ in 0..rounds {
             window.snapshot().unwrap();
             std::thread::sleep(Duration::from_millis(120));
+            files.take_checked();
+            files.take_answers();
+        }
+        // Files are looked at before they are changed.
+        for _ in 0..100 {
+            if files.running.get() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            files.take_checked();
+            files.take_finished();
             files.take_answers();
         }
         // A busy computer needs longer to read the folder.
@@ -2697,6 +2834,7 @@ mod tests {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
+            files.take_checked();
         }
         assert!(renamed.is_dir() && !folder.join("New folder").exists());
         drop(window);
@@ -2741,6 +2879,7 @@ mod tests {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
+            files.take_checked();
         }
         assert!(all());
         std::fs::remove_dir_all(&folder).unwrap();

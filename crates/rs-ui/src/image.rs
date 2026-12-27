@@ -13,7 +13,8 @@ use windows::{
             DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HBITMAP,
         },
         Graphics::Imaging::{
-            CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+            CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+            GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
             GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapEncoderNoCache,
             WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
         },
@@ -251,6 +252,19 @@ pub fn decode(bytes: &[u8]) -> windows::core::Result<Image> {
 impl Image {
     /// As the contents of a PNG file. Needs COM.
     pub fn to_png(&self) -> windows::core::Result<Vec<u8>> {
+        self.encode(&GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA)
+    }
+
+    /// As the contents of a JPEG file, without what is seen through. Needs COM.
+    pub fn to_jpeg(&self) -> windows::core::Result<Vec<u8>> {
+        self.encode(&GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR)
+    }
+
+    fn encode(
+        &self,
+        container: &windows::core::GUID,
+        mut format: windows::core::GUID,
+    ) -> windows::core::Result<Vec<u8>> {
         let (width, height) = (self.width as u32, self.height as u32);
         // SAFETY: COM is initialized on this thread and all objects live until the end. The
         // slice covers exactly the pixels. The stream's memory is copied while it is locked.
@@ -269,14 +283,13 @@ impl Image {
                 bytes,
             )?;
             let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
-            let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+            let encoder = factory.CreateEncoder(container, std::ptr::null())?;
             encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
             let mut frame = None;
             encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
             let frame = frame.ok_or_else(windows::core::Error::empty)?;
             frame.Initialize(None)?;
             frame.SetSize(width, height)?;
-            let mut format = GUID_WICPixelFormat32bppBGRA;
             frame.SetPixelFormat(&mut format)?;
             frame.WriteSource(&WICConvertBitmapSource(&format, &bitmap)?, std::ptr::null())?;
             frame.Commit()?;
@@ -288,9 +301,9 @@ impl Image {
             if start.is_null() {
                 return Err(windows::core::Error::from_thread());
             }
-            let png = std::slice::from_raw_parts(start.cast::<u8>(), length as usize).to_vec();
+            let file = std::slice::from_raw_parts(start.cast::<u8>(), length as usize).to_vec();
             let _ = GlobalUnlock(memory);
-            Ok(png)
+            Ok(file)
         }
     }
 

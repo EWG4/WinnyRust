@@ -573,6 +573,11 @@ pub fn apps() -> Option<String> {
     neighbour("rs-apps.exe")
 }
 
+/// The page with the solar system.
+pub fn solar_system() -> Option<String> {
+    neighbour("rs-orbit.exe")
+}
+
 fn neighbour(program: &str) -> Option<String> {
     let path = std::env::current_exe().ok()?.with_file_name(program);
     path.is_file().then(|| path.display().to_string())
@@ -585,7 +590,8 @@ pub fn borrowed_icon(program: &str) -> Option<String> {
         "rs-settings.exe" => "settings",
         "rs-tasks.exe" => "tasks",
         "rs-apps.exe" => "player",
-        "rs-bar.exe" | "rs-desktop.exe" | "rs-launcher.exe" | "rs-shell-boot.exe" => "shell",
+        "rs-bar.exe" | "rs-desktop.exe" | "rs-launcher.exe" | "rs-shell-boot.exe"
+        | "rs-orbit.exe" => "shell",
         _ => return None,
     };
     Some(format!("rs-apps:{id}"))

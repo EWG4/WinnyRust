@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -47,8 +47,15 @@ strip = "symbols"
 [profile.release.package.rs-ui]
 opt-level = 3
 
+# So does every pixel of the solar system.
+[profile.release.package.rs-orbit]
+opt-level = 3
+
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.dev.package.rs-ui]
+opt-level = 2
+
+[profile.dev.package.rs-orbit]
 opt-level = 2

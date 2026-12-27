@@ -7,3 +7,5 @@ pub mod netinfo;
 pub mod registry;
 pub mod search;
 pub mod startup;
+pub mod web;
+pub mod zones;

@@ -1,5 +1,37 @@
 # Changes
 
+## 0.3.0
+
+**The solar system** (Win+Shift+E)
+
+- A quiet page for when you leave the computer: all planets and 21 moons in 3D, real stars, the clock and the date. The planets, our Moon and the stars stand where they really are right now.
+- Earth mode: fly along the blue line, over real mountains, seas that mirror the Sun, and cities at night, with the clock above it. Press E, or let the page open with it.
+- Hills on the Earth, the Moon and Mars are lit as they were measured. Clouds throw shadows, storms move on Jupiter, moons darken what they pass, and northern lights hang over the poles.
+- With your permission, the clouds are those of these days, from a NASA satellite.
+- Click a planet and fly there. Turn it with the mouse, come closer with the wheel, and read what is known about it.
+- The Earth has day and night as they are at this moment, with the lights of the cities and a dot where you are. A small one is above the clock.
+- The International Space Station at its real place, with its height and what it flies over. It is NASA's own model with its real textures: the parts throw shadows on each other, and the wings turn to the Sun.
+- Icons of the programs that have written, without names and texts.
+- The weather, if you allow it. Until then nothing is asked from the Internet.
+- Settings > WinnyRust: open by itself after some minutes, lock when leaving, your place.
+- Drawn by the processor alone, without video memory. It slows down when nobody is there, and nothing is left of it when it is closed.
+
+**Files**
+
+- "The file is open in another program" now says in which one, and can close it and go on. Also in the menu of a file: Who has it open?
+
+**Taskbar**
+
+- The button for widgets is gone from the taskbar. Win+W still opens them, and Settings > Taskbar brings the button back.
+- Who uses the network? The network card leads to Task Manager, with the largest users at the top.
+
+**Movement**
+
+- Windows that are minimized or restored now move as smoothly as the screen allows, 165 frames a second on a 165 Hz monitor. Before, large ones reached about 40.
+- No more flicker when a window comes back from the taskbar.
+- App folders open from a point at their icon instead of a box.
+- The ZIP file contains the license.
+
 ## 0.2.0
 
 **App folders on the desktop**

@@ -224,6 +224,14 @@ impl Tasks {
         self.arrange();
     }
 
+    /// The processes with those that use the network the most at the top.
+    pub fn sort_by_network(&self) {
+        self.go(Page::Processes);
+        self.change_table(|table| table.order = Order { by: Field::Network, descending: true });
+        self.arrange();
+        self.repaint();
+    }
+
     /// Moves a column to where the pointer holds it.
     pub fn drag_column(&self, field: Field, at: (f32, f32)) {
         let table = self.table();

@@ -11,7 +11,7 @@ use windows::{
     core::BSTR,
 };
 
-use super::{Flag, Hive, children, number_choice};
+use super::{Flag, Hive, children, number_choice, orbit};
 use crate::{
     admin::{self, Task},
     model::{After, Page, Row},
@@ -163,7 +163,14 @@ pub fn own_rows() -> Vec<Row> {
             .group("On the taskbar")
             .about("Open all programs of a task in their places. The button next to Start, or Win+Y")
             .switch(config.bar.spaces, |on| sys::set_own("bar", "spaces", on)),
-        Row::new('\u{E90E}', "Taskbar").about("Side, style, height and what it shows").go(Page::Taskbar),
+        orbit::open(),
+        orbit::start(&config.orbit),
+        orbit::shortcut(&config.orbit),
+        orbit::after(&config.orbit),
+        orbit::lock(&config.orbit),
+        orbit::online(&config.orbit),
+        orbit::place(&config.orbit),
+        Row::new('\u{E90E}', "Taskbar").group("More").about("Side, style, height and what it shows").go(Page::Taskbar),
         Row::new('\u{E771}', "Design and colors")
             .group("Look")
             .about("Every single color, transparency and round corners")

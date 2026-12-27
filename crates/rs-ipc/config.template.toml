@@ -32,7 +32,7 @@
 #: show_seconds = false
 #: autohide = false              # slides away while nobody needs it
 #: show_search = true
-#: show_widgets = true
+#: show_widgets = false
 #: spaces = true                # programs and their places under a name, Win+Y
 #: show_bell = true             # the notifications next to the clock
 #: show_flashing = true         # programs that want attention light up
@@ -81,3 +81,13 @@
 
 [updates]                        # of rs-shell itself, if it was installed
 #: automatic = true
+
+[orbit]                          # the solar system, Win+Shift+E
+#: start = "system"             # or "earth": low above it, along the blue line
+#: shortcut = true
+#: after_minutes = 0             # opens by itself after so many minutes; 0: never
+#: lock = false                  # sign in again when leaving it
+#: online = false                # weather from open-meteo.com, space station from celestrak.org, clouds from NASA
+#: city = "Paris"                # default: a city in the time zone
+#: latitude = 48.9
+#: longitude = 2.4

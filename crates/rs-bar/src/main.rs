@@ -25,6 +25,7 @@ mod marks;
 mod media;
 mod monitors;
 mod notices;
+mod orbit;
 mod peek;
 mod preview;
 mod quick;

@@ -6,8 +6,9 @@
   to 25 ms, and back to the same memory as before when it is closed.
 - **Minimizing** (`rs-bar/src/genie.rs`, `rs-ui/src/flow.rs`). Without explorer.exe Windows asks the taskbar where a
   button is (`HSHELL_GETMINRECT`), but draws no movement, whatever the answer. It asks right *after* the window is gone.
-  DWM keeps the picture of a minimized window, so it is drawn from there in strips that become narrower. Nothing is
-  copied. If the bar minimizes or restores a window itself, the picture is there first; if the window does it, one or
+  DWM keeps the picture of a minimized window. It is copied once, through a hidden window of ours, and every frame is
+  drawn from that copy: 165 a second on a 165 Hz screen. Strips of a DWM thumbnail, as in 0.2.0, need 25 ms a frame.
+  When a window comes back, the last frame stays until the window is there and then fades. If the bar minimizes or restores a window itself, the picture is there first; if the window does it, one or
   two frames are missing. A window without a title bar that fills its screen is left alone: that is a game.
 - **Spaces** (`rs-bar/src/spaces.rs`). For each window the program, the title and the place, in `spaces.bin`. Windows
   that are open are found by program and title. For the others the program is started and its first new window is put in

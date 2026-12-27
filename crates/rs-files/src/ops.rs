@@ -107,6 +107,18 @@ pub enum Operation {
     Undo(Undo),
 }
 
+impl Operation {
+    /// What has to be free for it. Copies can be made of what is in use.
+    pub fn needs(&self) -> &[PathBuf] {
+        match self {
+            Self::Move { items, .. } | Self::RenameAll { items, .. } => items,
+            Self::Recycle(items) | Self::Delete(items) => items,
+            Self::Rename { item, .. } => std::slice::from_ref(item),
+            _ => &[],
+        }
+    }
+}
+
 /// What a new file starts with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Contents {

@@ -1228,6 +1228,7 @@ impl Icons {
             Item::separator(),
             Item::new(DISPLAY, "Display settings").glyph('\u{E7F4}'),
             Item::new(PERSONALIZE, "Personalize").glyph('\u{E771}'),
+            Item::new(ORBIT, "Solar system").glyph('\u{E708}').hint("Win+Shift+E"),
             Item::new(FEATURES, "WinnyRust settings").glyph('\u{E777}'),
             Item::separator(),
             Item::new(OPEN_FOLDER, "Open the desktop folder").glyph('\u{E838}'),
@@ -1254,6 +1255,11 @@ impl Icons {
             DISPLAY => start(|| shell::launch("ms-settings:display")),
             PERSONALIZE => start(|| shell::launch("ms-settings:personalization")),
             FEATURES => start(|| shell::launch("ms-settings:winnyrust")),
+            ORBIT => {
+                if let Some(program) = shell::solar_system() {
+                    start(move || shell::launch_with(&program, ""));
+                }
+            }
             REFRESH => {
                 self.pictures.borrow_mut().clear();
                 self.refresh();
@@ -1710,6 +1716,7 @@ const JOIN: u32 = 22;
 const DISSOLVE: u32 = 23;
 const APP_FOLDERS: u32 = 24;
 const FEATURES: u32 = 25;
+const ORBIT: u32 = 26;
 /// One for each of `Size::ALL`, `SORTS` and the first templates.
 const SIZE: u32 = 30;
 const SORT: u32 = 40;

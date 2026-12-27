@@ -159,19 +159,20 @@ pub struct Tasks {
 }
 
 /// Brings the window of an instance that already runs to the front.
-fn show_existing() -> bool {
+fn show_existing(by_network: bool) -> bool {
     // SAFETY: only passes a constant string and the handle Windows returned by value.
     unsafe {
         let Ok(hwnd) = FindWindowW(w!("rs-tasks"), None) else { return false };
         // It may have hidden itself.
-        let _ = PostMessageW(Some(hwnd), WM_APP_SHOW, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), WM_APP_SHOW, WPARAM(by_network.into()), LPARAM(0));
         actions::switch_to(hwnd);
     }
     true
 }
 
-pub fn run(config: &Config) -> anyhow::Result<()> {
-    if show_existing() {
+/// With `by_network`, those that use the network the most are at the top.
+pub fn run(config: &Config, by_network: bool) -> anyhow::Result<()> {
+    if show_existing(by_network) {
         return Ok(());
     }
     theme::apply_all(config);
@@ -196,6 +197,9 @@ pub fn run(config: &Config) -> anyhow::Result<()> {
         ViewWindow::create(&options, Rc::clone(&tasks)).context("could not create the window")?;
     let hwnd = window.hwnd();
     tasks.attach(hwnd)?;
+    if by_network {
+        tasks.sort_by_network();
+    }
     programs::dress(hwnd, "tasks");
     tasks.apply_on_top();
     window.animate_in(false);
@@ -812,7 +816,12 @@ impl View for Tasks {
             }
             WM_APP_ANSWER => self.take_answers(),
             WM_APP_TRAY if matches!(l.0 as u32, WM_LBUTTONUP | WM_RBUTTONUP) => self.show_again(),
-            WM_APP_SHOW => self.show_again(),
+            WM_APP_SHOW => {
+                self.show_again();
+                if w.0 == 1 {
+                    self.sort_by_network();
+                }
+            }
             WM_KEYDOWN => {
                 if !self.key(VIRTUAL_KEY(w.0 as u16)) {
                     return None;

@@ -32,6 +32,8 @@ pub enum Action {
     /// The program at this position, from 0.
     Program(usize),
     Launch(&'static str),
+    /// The page with the solar system.
+    Orbit,
     /// Choose a part of the screen.
     Snip,
     /// All of it, into a file at once.
@@ -54,7 +56,7 @@ pub enum Switch {
 /// Only the Windows key.
 const NONE: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(0);
 
-const KEYS: [(HOT_KEY_MODIFIERS, VIRTUAL_KEY, Action); 37] = [
+const KEYS: [(HOT_KEY_MODIFIERS, VIRTUAL_KEY, Action); 38] = [
     (NONE, VK_E, Action::Files),
     (NONE, VK_ESCAPE, Action::Tasks),
     (NONE, VK_R, Action::Run),
@@ -83,6 +85,7 @@ const KEYS: [(HOT_KEY_MODIFIERS, VIRTUAL_KEY, Action); 37] = [
     (MOD_CONTROL, VK_RETURN, Action::Launch("narrator.exe")),
     (NONE, VK_W, Action::Launch(rs_ui::shell::WIDGETS)),
     (MOD_SHIFT, VK_S, Action::Snip),
+    (MOD_SHIFT, VK_E, Action::Orbit),
     (NONE, VK_SNAPSHOT, Action::Screenshot),
     (MOD_CONTROL, VK_D, Action::NewDesktop),
     (MOD_CONTROL, VK_F4, Action::CloseDesktop),

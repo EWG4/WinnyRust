@@ -8,6 +8,7 @@ pub mod facts;
 pub mod filter;
 pub mod grid;
 pub mod history;
+pub mod holders;
 pub mod newfiles;
 mod office;
 pub mod ops;

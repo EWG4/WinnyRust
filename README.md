@@ -41,6 +41,24 @@ shrink as in Windows, or just go.
 
 Each of these has a switch in Settings > WinnyRust.
 
+## The solar system
+
+Win+Shift+E, or by itself when you leave the computer. Planets, moons and stars in 3D, with the clock above them.
+The planets, our Moon and the space station are where they really are right now. Click one and fly there.
+
+**Earth mode** flies along the blue line, over real mountains, seas, cities at night and, if you allow it, the clouds of these
+days from a NASA satellite. All of it is drawn by the processor alone.
+
+![Earth mode](docs/images/earth-mode.jpg)
+
+| All of it | Saturn |
+|---|---|
+| ![The solar system](docs/images/solar-system.jpg) | ![Saturn](docs/images/saturn.jpg) |
+
+| The Earth, with day and night of this moment | The space station |
+|---|---|
+| ![Earth](docs/images/earth.jpg) | ![Space station](docs/images/station.jpg) |
+
 ## Start and search
 
 | Start | Search for apps, files and settings |
@@ -152,6 +170,7 @@ The programs are then in `dist\rs-shell`. `rs-shell-boot.exe --help` lists what 
 | `rs-desktop` | Wallpaper and icons |
 | `rs-files`, `rs-settings`, `rs-tasks` | Files, settings, task manager |
 | `rs-apps` | Rusty Player |
+| `rs-orbit` | The solar system |
 
 ## Good to know
 
@@ -164,4 +183,6 @@ The programs are then in `dist\rs-shell`. `rs-shell-boot.exe --help` lists what 
 ## License
 
 [MIT](LICENSE). Not part of it: the wallpaper and the icons of other programs in the pictures, and the music in the
-video ("Future Tech Industrial" by GenZBeats, Pixabay Content License).
+video ("Future Tech Industrial" by GenZBeats, Pixabay Content License). The maps of the
+planets are from NASA and [Solar System Scope](https://www.solarsystemscope.com/textures/) (CC BY 4.0):
+[all sources](crates/rs-orbit/assets/SOURCES.md).

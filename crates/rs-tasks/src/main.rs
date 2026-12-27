@@ -44,5 +44,5 @@ fn run(config: &Config) -> anyhow::Result<()> {
             .context("could not enable per-monitor DPI awareness")?;
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().context("could not start COM")?;
     }
-    ui::run(config)
+    ui::run(config, std::env::args().any(|argument| argument == "--network"))
 }

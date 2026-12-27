@@ -14,7 +14,7 @@ const BIOS: &str = r"HARDWARE\DESCRIPTION\System\BIOS";
 const STOCK_MAPPING: &str = r"SYS:Microsoft\Windows NT\CurrentVersion\Winlogon";
 
 /// Every program that has to be in the same folder.
-pub const FILES: [&str; 8] = [
+pub const FILES: [&str; 9] = [
     "rs-shell-boot.exe",
     "rs-bar.exe",
     "rs-desktop.exe",
@@ -23,6 +23,7 @@ pub const FILES: [&str; 8] = [
     "rs-tasks.exe",
     "rs-settings.exe",
     "rs-apps.exe",
+    "rs-orbit.exe",
 ];
 
 pub fn install(outside_vm: bool) -> anyhow::Result<String> {
