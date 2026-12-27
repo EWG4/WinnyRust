@@ -37,3 +37,8 @@ pub enum IpcError {
 }
 
 pub type Result<T> = std::result::Result<T, IpcError>;
+
+/// The version as people see it, with up to four numbers. Cargo writes the last one after a plus sign.
+pub fn version() -> String {
+    env!("CARGO_PKG_VERSION").replace('+', ".")
+}

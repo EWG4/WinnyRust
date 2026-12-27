@@ -1,5 +1,9 @@
 # Changes
 
+## 0.3.1
+
+- Start with Windows: a switch at the top of Settings > WinnyRust. No more command in PowerShell.
+
 ## 0.3.0
 
 **The solar system** (Win+Shift+E)

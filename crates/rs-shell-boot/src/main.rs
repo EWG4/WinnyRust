@@ -42,6 +42,8 @@ rs-shell-boot: rs-shell session supervisor
   --restart            Start the running rs-shell again. Open programs stay.
   --install-hkcu       Make rs-shell the shell of this user at the next sign-in. Only in a
                        virtual machine, unless --not-a-vm is added.
+  --sign-in-on         Use rs-shell from the next sign-in on. Settings > WinnyRust does this.
+  --sign-in-off        Use explorer.exe again from the next sign-in on. Nothing is ended now.
   --list-autorun       Show the startup programs, without starting them.
   --panic, --restore   Stop rs-shell, make explorer.exe the shell again and start it.
   --borrow-explorer [WHAT]
@@ -64,6 +66,8 @@ fn main() -> ExitCode {
         ["--dry-run"] => run(RunMode::DryRun, false),
         ["--install-hkcu"] => install_command(false),
         ["--install-hkcu", "--not-a-vm"] => install_command(true),
+        ["--sign-in-on"] => install_command(true),
+        ["--sign-in-off"] => setup_command(install::remove),
         ["--install"] => {
             setup_command(|| Ok(format!("installed in {}", setup::install()?.display())))
         }

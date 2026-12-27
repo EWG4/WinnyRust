@@ -68,6 +68,16 @@ pub fn install(outside_vm: bool) -> anyhow::Result<String> {
     Ok(lines.join("\n"))
 }
 
+/// The opposite, for the next sign-in. What runs now goes on.
+pub fn remove() -> anyhow::Result<String> {
+    let removed = registry::restore_explorer(WINLOGON).context("could not write the registry")?;
+    Ok(if removed {
+        "explorer.exe is the shell again from the next sign-in on".to_owned()
+    } else {
+        "explorer.exe is the shell already".to_owned()
+    })
+}
+
 /// The command line for `userinit.exe`, which treats a comma as the start of another program.
 fn shell_value(exe: &Path) -> anyhow::Result<String> {
     let path = exe.to_str().context("the path is not valid Unicode")?;

@@ -27,6 +27,6 @@ pub fn init(component: &'static str, level: LogLevel) -> std::io::Result<()> {
         .map_err(std::io::Error::other)?;
 
     std::panic::set_hook(Box::new(|info| tracing::error!(%info, "panic")));
-    tracing::info!(pid = std::process::id(), version = env!("CARGO_PKG_VERSION"), "started");
+    tracing::info!(pid = std::process::id(), version = crate::version(), "started");
     Ok(())
 }

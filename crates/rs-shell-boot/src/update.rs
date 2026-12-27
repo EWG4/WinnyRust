@@ -46,21 +46,23 @@ const PACKAGE: &str = "rs-shell-x64.zip";
 const LARGEST: usize = 64 << 20;
 const VERSION_FILE: &str = "version.txt";
 
-type Version = [u32; 3];
+type Version = [u32; 4];
 
-/// `v1.2.3` or `1.2.3`.
+/// `v1.2.3` or `1.2.3`, and `1.2.3.4` for something small.
 fn parse(text: &str) -> Option<Version> {
     let mut parts = text.trim().trim_start_matches('v').split('.').map(|part| part.parse().ok());
-    let version = [parts.next()??, parts.next()??, parts.next()??];
+    let version =
+        [parts.next()??, parts.next()??, parts.next()??, parts.next().unwrap_or(Some(0))?];
     parts.next().is_none().then_some(version)
 }
 
-fn name([major, minor, patch]: Version) -> String {
-    format!("{major}.{minor}.{patch}")
+fn name([major, minor, patch, small]: Version) -> String {
+    let small = if small > 0 { format!(".{small}") } else { String::new() };
+    format!("{major}.{minor}.{patch}{small}")
 }
 
 fn own_version() -> anyhow::Result<Version> {
-    parse(env!("CARGO_PKG_VERSION")).context("this program has no version")
+    parse(&rs_ipc::version()).context("this program has no version")
 }
 
 fn folder() -> anyhow::Result<PathBuf> {
@@ -323,12 +325,16 @@ mod tests {
 
     #[test]
     fn versions_are_compared_as_numbers() {
-        assert_eq!(parse("v0.10.2"), Some([0, 10, 2]));
-        assert_eq!(parse("1.2.3\r\n"), Some([1, 2, 3]));
-        for wrong in ["", "v1.2", "1.2.3.4", "1.2.x", "latest"] {
+        assert_eq!(parse("v0.10.2"), Some([0, 10, 2, 0]));
+        assert_eq!(parse("1.2.3\r\n"), Some([1, 2, 3, 0]));
+        for wrong in ["", "v1.2", "1.2.3.4.5", "1.2.3.x", "1.2.x", "latest"] {
             assert_eq!(parse(wrong), None, "{wrong}");
         }
         assert!(parse("0.10.0") > parse("0.9.9"));
+        assert!(parse("0.3.0.1") > parse("0.3.0") && parse("0.3.1") > parse("0.3.0.1"));
+        for text in ["0.3.0", "0.3.0.1"] {
+            assert_eq!(name(parse(text).unwrap()), text);
+        }
         assert!(own_version().is_ok());
     }
 

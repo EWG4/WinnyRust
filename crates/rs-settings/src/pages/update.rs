@@ -114,9 +114,21 @@ fn waiting() -> Option<String> {
     std::fs::read_to_string(folder.join(r"update\ready\version.txt")).ok()
 }
 
+/// Whether Windows starts it at sign-in instead of explorer.exe.
+fn at_sign_in() -> Row {
+    const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    let shell = Hive::User.text(WINLOGON, "Shell").unwrap_or_default().to_lowercase();
+    Row::new('\u{E7E8}', "Start with Windows")
+        .group("Startup")
+        .about("From the next sign-in on. Ctrl+Alt+Shift+Backspace always brings Windows Explorer back")
+        .switch(shell.contains("rs-shell-boot"), |on| {
+            sys::ask_boot(if on { "--sign-in-on" } else { "--sign-in-off" }).map(drop)
+        })
+}
+
 /// The updates of this program itself, which `rs-shell-boot.exe` does.
 pub fn own_rows() -> Vec<Row> {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = rs_ipc::version();
     let row = Row::new('\u{E895}', "Check for updates").group("Version");
     let row = match waiting() {
         Some(new) => {
@@ -139,6 +151,7 @@ pub fn own_rows() -> Vec<Row> {
     let automatic = config.updates.automatic;
     let moves = Movement::ALL.iter().position(|(movement, ..)| *movement == config.ui.movement);
     vec![
+        at_sign_in(),
         Row::new('\u{E921}', "Minimizing windows")
             .group("Movement")
             .about("Flow pours the window into its button, Shrink is like Windows. Also for app folders")

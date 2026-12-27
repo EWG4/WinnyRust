@@ -134,11 +134,7 @@ turn it off. Version 0.1.0 cannot do this yet; there, repeat the three steps onc
 
 ### Make it your shell
 
-```powershell
-& "$env:LOCALAPPDATA\Programs\rs-shell\rs-shell-boot.exe" --install-hkcu --not-a-vm
-```
-
-Then sign out and in again. Only your user is affected.
+Settings > WinnyRust > **Start with Windows**. Then sign out and in again. Only your user is affected.
 
 ### Go back
 

@@ -130,7 +130,7 @@ pub fn install() -> anyhow::Result<PathBuf> {
     }
     let entry = [
         ("DisplayName", "rs-shell".to_owned()),
-        ("DisplayVersion", env!("CARGO_PKG_VERSION").to_owned()),
+        ("DisplayVersion", rs_ipc::version()),
         ("Publisher", "WinnyRust".to_owned()),
         ("DisplayIcon", boot.clone()),
         ("InstallLocation", text(&folder)?),
