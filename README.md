@@ -1,5 +1,7 @@
 # WinnyRust
 
+[![Discord](https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/6N9pTzVzKz)
+
 A desktop shell for Windows 11, written in Rust. It takes the place of `explorer.exe`: taskbar, Start and
 search, desktop, file manager, settings and task manager.
 
@@ -16,7 +18,7 @@ search, desktop, file manager, settings and task manager.
 
 > **Early and personal software.** It replaces a central part of Windows. Try it in a virtual machine first.
 
-**[Install](#install)** · **[Releases](https://github.com/EWG4/WinnyRust/releases)**
+**[Install](#install)** · **[Releases](https://github.com/EWG4/WinnyRust/releases)** · **[Discord](https://discord.gg/6N9pTzVzKz)**
 
 ## Taskbar
 
@@ -143,6 +145,7 @@ The programs are then in `dist\rs-shell`. `rs-shell-boot.exe --help` lists what 
 
 ## Good to know
 
+- Questions, ideas or something broken? Come to the [Discord server](https://discord.gg/6N9pTzVzKz) or open an [issue](https://github.com/EWG4/WinnyRust/issues).
 - Only tested on Windows 11, build 26300.
 - Whether the anti-cheat of a game accepts another shell is up to that game.
 - `docs/` tells how it was made, phase by phase. `archive/` has programs that are not part of it any more.
