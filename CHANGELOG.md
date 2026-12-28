@@ -1,5 +1,26 @@
 # Changes
 
+## 0.3.4
+
+No more windows of Windows Explorer in between.
+
+**Copying, moving and deleting**
+
+- Progress and questions have our own look everywhere: in Files, on the desktop, and for files you drag and drop.
+- If a name is there already, you see both files with size, date and which one is newer. Replace, keep both or skip, one by one or for all.
+- A file that is replaced stays until the new one is complete, so stopping in the middle loses nothing.
+- If something is in use or not allowed, it says so, and you can try again, go on as administrator, or skip it.
+- Nothing is deleted for good without a question, also when it does not fit into the Recycle Bin.
+- Questions about administrator rights, and the menu when you drag with the right button, still come from Windows.
+
+**Other programs**
+
+- "Show in folder" in browsers, download managers and other programs opens our Files with the file selected. Turn it off in Settings > WinnyRust > Files > Open folders with Files.
+
+**Dragging**
+
+- Drag a file out of a Files window that is behind another one, and it stays behind. So you can drop it right into the chat in front of it.
+
 ## 0.3.3
 
 Lighter and faster, and it looks the same. Made with slower computers in mind.

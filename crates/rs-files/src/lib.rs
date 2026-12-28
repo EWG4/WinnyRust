@@ -1,5 +1,6 @@
 //! The parts of the file manager. The desktop uses some of them as well.
 
+pub mod cards;
 pub mod defaults;
 pub mod dragdrop;
 pub mod draw;

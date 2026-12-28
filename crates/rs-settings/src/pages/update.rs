@@ -254,7 +254,7 @@ pub fn file_rows() -> Vec<Row> {
         ),
         own(
             Row::new('\u{E8E5}', "Open folders with Files")
-                .about("Off: Windows Explorer opens them"),
+                .about("Also when another program shows a file. Off: Windows Explorer opens them"),
             files.replace_explorer,
             "replace_explorer",
         ),

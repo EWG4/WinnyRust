@@ -81,6 +81,7 @@ use crate::{
     spaces::{self, Opening, Running, Spaces, SpacesCard},
     status::{self, Status, Watch},
     switcher::{self, Switcher},
+    takeover,
     telemetry::Telemetry,
     toasts,
     tooltip::Tooltip,
@@ -2062,6 +2063,8 @@ impl App {
     fn request_pins(&self) {
         let config = self.config.borrow();
         shell::replace_explorer(config.files.replace_explorer);
+        // While explorer.exe is the shell, its windows are wanted.
+        takeover::enable(self.mode == RunMode::Shell && config.files.replace_explorer);
         let pins = config.bar.pinned.as_ref();
         let pins =
             pins.map(|pins| pins.iter().filter_map(|pin| programs::successor(pin)).collect());

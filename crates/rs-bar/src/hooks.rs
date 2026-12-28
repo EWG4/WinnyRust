@@ -21,7 +21,7 @@ use windows::Win32::{
     },
 };
 
-use crate::windows_list::class_name;
+use crate::{takeover, windows_list::class_name};
 
 /// What happened since the last look. Events only set flags, so a burst costs one refresh.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -152,9 +152,13 @@ unsafe extern "system" fn on_event(
     if root != hwnd && !(event == EVENT_OBJECT_DESTROY && root.is_invalid()) {
         return;
     }
-    if event == EVENT_OBJECT_SHOW && class_name(hwnd) == "SysDragImage" {
-        // The picture below the pointer. Windows has no other sign for a drag.
-        return tell_desktop();
+    if matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW) {
+        let class = class_name(hwnd);
+        if event == EVENT_OBJECT_SHOW && class == "SysDragImage" {
+            // The picture below the pointer. Windows has no other sign for a drag.
+            return tell_desktop();
+        }
+        takeover::seen(hwnd, &class);
     }
     let before = PENDING.get();
     let mut changes = before;

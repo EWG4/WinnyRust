@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.package]
 # Cargo knows only three numbers. A fourth one goes after a plus sign: 0.3.1+1 is shown as 0.3.1.1.
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"

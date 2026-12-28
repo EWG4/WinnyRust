@@ -5,7 +5,10 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender},
+    },
     time::{Duration, Instant},
 };
 
@@ -16,6 +19,7 @@ use rs_files::{
     newfiles::Template,
     ops::{self, Clip, Operation, Undo},
     others, shellmenu,
+    transfer::Progress,
     watch::Watch,
     worker::{Answer, Worker},
 };
@@ -89,7 +93,7 @@ const JUST_NOW: Duration = Duration::from_millis(250);
 /// The pictures as they were the last time. Asking Windows for all of them takes seconds.
 const PICTURES: &str = "desktop-icons.bin";
 
-const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+const RECYCLE_BIN: &str = dragdrop::BIN;
 const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
 const CONTROL_PANEL: &str = "::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}";
 const THIS_PC: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
@@ -957,6 +961,10 @@ impl Icons {
     // Doing things.
 
     fn run(&self, operation: Operation) {
+        self.start(operation);
+    }
+
+    fn start(&self, operation: Operation) -> Option<Arc<Progress>> {
         let (sender, target) = (self.finished.0.clone(), self.hwnd.get().0 as isize);
         ops::start(operation, move |result| {
             let result = result.map_err(|error| error.message().trim().to_owned());
@@ -966,7 +974,7 @@ impl Icons {
                 let window = HWND(target as *mut _);
                 PostMessageW(Some(window), WM_APP_DONE, WPARAM(0), LPARAM(0))
             };
-        });
+        })
     }
 
     fn take_finished(&self) {
@@ -1935,6 +1943,16 @@ impl DropZone for Icons {
             self.repaint();
         }
         folder
+    }
+
+    fn receive(&self, items: Vec<PathBuf>, to: PathBuf, moving: bool) -> Option<Arc<Progress>> {
+        self.start(if to.as_os_str() == dragdrop::BIN {
+            Operation::Recycle(items)
+        } else if moving {
+            Operation::Move { items, to }
+        } else {
+            Operation::Copy { items, to }
+        })
     }
 
     fn take(&self, at: (i32, i32)) -> bool {

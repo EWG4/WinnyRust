@@ -46,7 +46,10 @@ fn explorer(from: &Path, to: &Path) -> anyhow::Result<()> {
 
 fn ours(from: &Path, to: &Path) -> anyhow::Result<()> {
     let (sender, done) = mpsc::channel();
-    let progress = std::sync::Arc::new(rs_files::transfer::Progress::new(false, to.into()));
+    let progress = std::sync::Arc::new(rs_files::transfer::Progress::new(
+        rs_files::transfer::Work::Copy,
+        to.into(),
+    ));
     let items = vec![from.to_path_buf()];
     ops::start_watched(Operation::Copy { items, to: to.into() }, Some(progress), move |result| {
         let _ = sender.send(result.map(|_| ()));

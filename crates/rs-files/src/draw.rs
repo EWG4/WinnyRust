@@ -12,6 +12,7 @@ use rs_ui::{
 };
 
 use crate::{
+    cards,
     entry::{Column, Entry, date_text, size_text},
     peek::Page,
     places::{self, Location},
@@ -927,62 +928,27 @@ impl Files {
         }
     }
 
-    /// What is being copied or moved, above the status line.
+    /// What is being copied, moved or deleted, above the status line.
     fn draw_transfers(&self, p: &mut Painter<'_, Id>, layout: &Layout) {
-        const SIZE: (f32, f32) = (372.0, 92.0);
+        let size = cards::CARD;
         let mut bottom = layout.area.h - STATUS - 12.0;
         for (index, progress) in self.transfers.borrow().iter().enumerate() {
-            let elapsed = progress.started.elapsed().as_secs_f32();
-            let away = progress.elsewhere.load(Relaxed) || progress.finished.load(Relaxed);
-            // Most are over before anybody could read this.
-            if away || elapsed < 0.35 || bottom < SIZE.1 + 100.0 {
+            let early = progress.started.elapsed() < cards::PATIENCE;
+            if early || progress.finished.load(Relaxed) || bottom < size.1 + 100.0 {
                 continue;
             }
             let id = progress.started;
             let new = p.spring_from(("transfer", id), 0.0, 1.0, Feel::SMOOTH).clamp(0.0, 1.0);
-            let x = layout.area.w - SIZE.0 - 20.0;
-            let card = rect(x, bottom - SIZE.1 + 14.0 * (1.0 - new), SIZE.0, SIZE.1);
-            bottom -= SIZE.1 + 8.0;
-            let paused = progress.paused.load(Relaxed);
-            let files = progress.files.load(Relaxed);
-            let done = progress.files_done.load(Relaxed);
-            let share = progress.share();
+            let x = layout.area.w - size.0 - 20.0;
+            let card = rect(x, bottom - size.1 + 14.0 * (1.0 - new), size.0, size.1);
+            bottom -= size.1 + 8.0;
             p.faded(new, |p| {
                 p.zone(card, Id::Transfer(index));
                 p.fill(card, 14.0, theme::sheet());
                 p.stroke(card, 14.0, theme::line());
-                let text = rect(card.x + 16.0, card.y + 10.0, card.w - 100.0, 22.0);
-                let what = if progress.moving { "Moving" } else { "Copying" };
-                let to = places::folder_name(&progress.to);
-                let title = format!("{what} {files} {} to {to}", noun(files));
-                p.label(text, &title, theme::STRONG, theme::text(), Align::Left);
-                let keys = [
-                    (Id::Pause(index), if paused { '\u{E768}' } else { '\u{E769}' }, 74.0),
-                    (Id::Stop(index), '\u{E711}', 40.0),
-                ];
-                for (id, glyph, from_right) in keys {
-                    let key = rect(card.right() - from_right, card.y + 6.0, 30.0, 30.0);
-                    p.button(key, 10.0, id);
-                    p.glyph(key, glyph, 12.0, theme::text());
-                }
-                let line = rect(card.x + 16.0, card.y + 46.0, card.w - 32.0, 6.0);
-                p.fill(line, 3.0, theme::line());
-                let shown = p.spring(("share", id), share, Feel::SMOOTH).clamp(0.0, 1.0);
-                let color = if paused { theme::faint() } else { theme::accent() };
-                p.fill(Rect { w: (line.w * shown).max(6.0), ..line }, 3.0, color);
-                let below = rect(line.x, line.bottom() + 8.0, line.w, 20.0);
-                let bytes = progress.bytes_done.load(Relaxed) as f32;
-                let speed = size_text((bytes / elapsed.max(0.1)) as u64);
-                let state = if paused {
-                    "Paused".to_owned()
-                } else {
-                    format!("{:.0}%   {speed}/s   {done} of {files}", share * 100.0)
-                };
-                p.label(below, &state, theme::CAPTION, theme::muted(), Align::Left);
-                if !paused && share > 0.02 {
-                    let left = time_left(elapsed / share * (1.0 - share));
-                    p.label(below, &left, theme::CAPTION, theme::muted(), Align::Right);
-                }
+                let keys =
+                    cards::Keys { stop: Id::Stop(index), pause: Id::Pause(index), hide: None };
+                cards::draw(p, card, progress, keys);
             });
         }
     }
@@ -1034,19 +1000,6 @@ impl Files {
             format!("{size}|.{}", entry.extension())
         };
         self.icon(&key, &entry.path, size, false)
-    }
-}
-
-fn noun(files: usize) -> &'static str {
-    if files == 1 { "file" } else { "files" }
-}
-
-fn time_left(seconds: f32) -> String {
-    match seconds as u64 {
-        0..=4 => "A few seconds left".into(),
-        seconds @ 5..=59 => format!("{seconds} seconds left"),
-        seconds @ 60..=3599 => format!("{} min left", seconds.div_ceil(60)),
-        seconds => format!("{} h {} min left", seconds / 3600, seconds % 3600 / 60),
     }
 }
 

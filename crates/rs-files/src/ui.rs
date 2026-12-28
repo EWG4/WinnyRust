@@ -28,7 +28,7 @@ use rs_ui::{
     programs, redirect, shell, theme,
     view::{
         Button, Input, Position, View, ViewOptions, ViewWindow, content_rect, content_size, fade,
-        request_repaint,
+        from_screen, request_repaint,
     },
     window::run_message_loop,
 };
@@ -44,11 +44,13 @@ use windows::{
                 VK_T, VK_TAB, VK_UP, VK_V, VK_W, VK_X, VK_Z,
             },
             WindowsAndMessaging::{
-                KillTimer, PostMessageW, PostQuitMessage, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
-                SPIF_UPDATEINIFILE, SW_HIDE, SW_MAXIMIZE, SW_SHOW, SetTimer, SetWindowTextW,
-                ShowWindow, SystemParametersInfoW, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
-                WM_COPYDATA, WM_DESTROY, WM_DEVICECHANGE, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-                WM_NCHITTEST, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WS_EX_APPWINDOW,
+                GetForegroundWindow, KillTimer, MA_NOACTIVATE, PostMessageW, PostQuitMessage,
+                SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_HIDE, SW_MAXIMIZE,
+                SW_SHOW, SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow,
+                SystemParametersInfoW, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_COPYDATA,
+                WM_DESTROY, WM_DEVICECHANGE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+                WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+                WS_EX_APPWINDOW,
             },
         },
     },
@@ -56,6 +58,7 @@ use windows::{
 };
 
 use crate::{
+    cards,
     dragdrop::{self, DropZone, Registration},
     draw::{Layout, TITLE_BAR, marquee_rect},
     entry::{self, Column, Entry, Group, Order},
@@ -258,6 +261,9 @@ pub struct Files {
     before_marquee: RefCell<std::collections::BTreeSet<usize>>,
     /// Where an item was pressed, until it is dragged or released.
     pressed: Cell<Option<(usize, (f32, f32))>>,
+    /// A file was pressed while another window was in front, which stays there until the button is
+    /// released: the file may be on its way into it.
+    waits: Cell<bool>,
     /// The drive, place or recent file that was clicked once. A second click opens it.
     pub marked: Cell<Option<Id>>,
     /// How often another location was opened, and the count at the first press of a double click.
@@ -403,6 +409,7 @@ impl Files {
             marquee: Cell::new(None),
             before_marquee: RefCell::default(),
             pressed: Cell::new(None),
+            waits: Cell::new(false),
             marked: Cell::new(None),
             steps: Cell::new(0),
             pressed_at: Cell::new(0),
@@ -777,7 +784,8 @@ impl Files {
     /// First looks whether another program has one of the files open. Only then can it be said who.
     fn run_operation(&self, operation: Operation) {
         if operation.needs().is_empty() {
-            return self.start_operation(operation);
+            self.start_operation(operation);
+            return;
         }
         self.look_for_holders(operation, None);
     }
@@ -808,7 +816,7 @@ impl Files {
         while let Ok((operation, held)) = self.checked.1.try_recv() {
             self.running.set(self.running.get().saturating_sub(1));
             match (operation, held) {
-                (Some(operation), None) => self.start_operation(operation),
+                (Some(operation), None) => _ = self.start_operation(operation),
                 (Some(operation), Some(held)) => self.ask_about(operation, held),
                 (None, held) => self.tell_holders(held),
             }
@@ -851,7 +859,7 @@ impl Files {
                 self.look_for_holders(operation, Some(held));
             }
             Some(2) => self.look_for_holders(operation, None),
-            Some(3) => self.start_operation(operation),
+            Some(3) => _ = self.start_operation(operation),
             _ => {}
         }
         self.repaint();
@@ -890,22 +898,17 @@ impl Files {
         self.repaint();
     }
 
-    fn start_operation(&self, operation: Operation) {
+    fn start_operation(&self, operation: Operation) -> Option<Arc<Progress>> {
         let (sender, target) = (self.finished.0.clone(), self.hwnd.get().0 as isize);
         self.notice.replace(None);
         self.running.set(self.running.get() + 1);
-        let progress = match &operation {
-            Operation::Copy { to, .. } => Some(Progress::new(false, to.clone())),
-            Operation::Move { to, .. } => Some(Progress::new(true, to.clone())),
-            _ => None,
-        };
-        let progress = progress.map(Arc::new);
+        let progress = operation.progress();
         if let Some(progress) = &progress {
             self.transfers.borrow_mut().push(Arc::clone(progress));
             // SAFETY: our own live window; no callback is passed.
             unsafe { SetTimer(Some(self.hwnd.get()), TRANSFER_TIMER, 80, None) };
         }
-        ops::start_watched(operation, progress, move |result| {
+        ops::start_watched(operation, progress.clone(), move |result| {
             let result = result.map_err(|error| error.message().trim().to_owned());
             let _ = sender.send(result);
             // SAFETY: posting from another thread is allowed; no pointers are passed.
@@ -914,6 +917,7 @@ impl Files {
                 PostMessageW(Some(window), WM_APP_DONE, WPARAM(0), LPARAM(0))
             };
         });
+        progress
     }
 
     fn take_finished(&self) {
@@ -2065,6 +2069,7 @@ impl Files {
                     return;
                 }
                 self.pressed.set(None);
+                self.waits.set(false);
                 let items = self.with_tab(Tab::paths);
                 // SAFETY: no arguments. OLE takes the mouse over from here.
                 let _ = unsafe { ReleaseCapture() };
@@ -2106,6 +2111,10 @@ impl Files {
             Button::Back => self.step(false),
             Button::Forward => self.step(true),
             Button::Left => {
+                if self.waits.take() {
+                    // SAFETY: our own live window.
+                    let _ = unsafe { SetForegroundWindow(self.hwnd.get()) };
+                }
                 if self.grip.take().is_some() {
                     self.save_state();
                 }
@@ -2614,6 +2623,13 @@ impl View for Files {
                 let zones = self.title_zones.borrow();
                 return Some(frame::hit_test(hwnd, l, TITLE_BAR, &zones));
             }
+            WM_MOUSEACTIVATE => {
+                // SAFETY: no arguments.
+                let behind = unsafe { GetForegroundWindow() } != hwnd;
+                let left = (l.0 >> 16) as u32 & 0xffff == WM_LBUTTONDOWN;
+                self.waits.set(behind && left && self.is_file(from_screen(hwnd, cursor())));
+                return self.waits.get().then_some(LRESULT(MA_NOACTIVATE as isize));
+            }
             WM_SIZE => {
                 self.resized(hwnd);
                 return None;
@@ -2655,8 +2671,9 @@ impl View for Files {
                 if self.running.get() == 0 {
                     fade(hwnd);
                 } else {
-                    // What is being copied goes on.
+                    // What is being copied goes on, and can still be seen.
                     self.leaving.set(true);
+                    self.transfers.borrow().iter().for_each(cards::watch);
                     // SAFETY: our own live window.
                     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
                 }
@@ -2682,9 +2699,27 @@ impl DropZone for Files {
         }
         folder
     }
+
+    fn receive(&self, items: Vec<PathBuf>, to: PathBuf, moving: bool) -> Option<Arc<Progress>> {
+        self.start_operation(if moving {
+            Operation::Move { items, to }
+        } else {
+            Operation::Copy { items, to }
+        })
+    }
 }
 
 impl Files {
+    /// Whether a file or folder is there that could be dragged away.
+    fn is_file(&self, at: Position) -> bool {
+        let list = self.window_layout().list;
+        list.contains(at)
+            && self.with_tab(|tab| {
+                let grid = self.grid(tab, list);
+                grid.visible(tab.scroll).any(|index| grid.item(index, tab.scroll).contains(at))
+            })
+    }
+
     fn folder_at(&self, at: (f32, f32)) -> Option<PathBuf> {
         let layout = self.window_layout();
         if layout.sidebar.contains(at) {
@@ -2718,7 +2753,7 @@ impl Files {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, WS_POPUP};
 
     use super::*;
 
@@ -2981,6 +3016,46 @@ mod tests {
         assert_eq!(place(1), Some(folder.clone()), "a file is not a place");
         assert_eq!(files.drop_at(window.hwnd(), Some((500, 20))), None);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Only a press on a file leaves the other window in front.
+    #[test]
+    fn files_can_be_told_from_the_rest() {
+        let root = sandbox("press");
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        let files = files();
+        let window = window(&files, (1000, 700), 1.0);
+        files.open(Location::Folder(root.clone()));
+        settle(&files, &window, 40);
+        let list = files.window_layout().list;
+        let place = files.with_tab(|tab| files.grid(tab, list).item(0, 0.0)).center();
+        assert!(files.is_file(place));
+        assert!(!files.is_file((place.0, list.bottom() - 5.0)) && !files.is_file((5.0, 5.0)));
+        // The window comes to the pointer, not the other way round.
+        let press = |under: Position| {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                HTCLIENT, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos,
+            };
+            let hwnd = window.hwnd();
+            let (at, off) = (cursor(), window.margin());
+            let left = at.x - under.0 as i32 - off;
+            let top = at.y - under.1 as i32 - off;
+            let what = LPARAM(((WM_LBUTTONDOWN as isize) << 16) | HTCLIENT as isize);
+            // SAFETY: our own live window, which stays hidden.
+            unsafe {
+                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                SetWindowPos(hwnd, None, left, top, 0, 0, flags).unwrap();
+                let answer = SendMessageW(hwnd, WM_MOUSEACTIVATE, None, Some(what));
+                answer.0 == MA_NOACTIVATE as isize
+            }
+        };
+        // Somebody may be using the mouse meanwhile.
+        assert!((0..20).any(|_| press(place)), "the other window stays in front");
+        assert!((0..20).any(|_| !press((5.0, 5.0))), "elsewhere a click brings it forward");
+        files.waits.set(false);
+        let moved = files.receive(vec![root.join("a.txt")], root.join("x"), true);
+        assert_eq!(moved.map(|progress| progress.work), Some(crate::transfer::Work::Move));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

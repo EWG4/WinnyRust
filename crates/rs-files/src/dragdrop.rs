@@ -1,11 +1,13 @@
 //! Dragging files out of and into the window. What happens on a drop is decided by the folder's
 //! own drop target, so it is the same as in File Explorer: move or copy by drive, Ctrl, Shift
-//! and Alt, and a menu with the right button. Browsers and chat programs accept the files too.
+//! and Alt, and a menu with the right button. Files are then copied by us, everything else by the
+//! folder. Browsers and chat programs accept the files too.
 
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Weak,
+    sync::{Arc, atomic::Ordering},
 };
 
 use windows::{
@@ -13,21 +15,32 @@ use windows::{
         Foundation::{HWND, POINT, POINTL},
         Graphics::Gdi::ScreenToClient,
         System::{
-            Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject},
+            Com::{
+                CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject,
+                TYMED_HGLOBAL,
+            },
+            Memory::{GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{
                 DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
-                IDropTarget, IDropTarget_Impl, RegisterDragDrop, RevokeDragDrop,
+                IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
             },
-            SystemServices::MODIFIERKEYS_FLAGS,
+            SystemServices::{MK_RBUTTON, MODIFIERKEYS_FLAGS},
         },
-        UI::Shell::{
-            BHID_DataObject, BHID_SFUIObject, CLSID_DragDropHelper, IDropTargetHelper, SHDoDragDrop,
+        UI::{
+            Shell::{
+                BHID_DataObject, BHID_SFUIObject, CLSID_DragDropHelper, IDataObjectAsyncCapability,
+                IDropTargetHelper, SHDoDragDrop,
+            },
+            WindowsAndMessaging::{
+                DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+                QS_ALLINPUT, TranslateMessage,
+            },
         },
     },
-    core::{Ref, Result, implement},
+    core::{Interface, Ref, Result, implement},
 };
 
-use crate::ops;
+use crate::{ops, transfer::Progress};
 
 /// What the window tells about a place under the pointer.
 pub trait DropZone {
@@ -40,6 +53,72 @@ pub trait DropZone {
     fn take(&self, at: (i32, i32)) -> bool {
         let _ = at;
         false
+    }
+
+    /// Copies or moves files into this folder, which may be [`BIN`]. `None` if the window does not
+    /// do that.
+    fn receive(&self, items: Vec<PathBuf>, to: PathBuf, moving: bool) -> Option<Arc<Progress>> {
+        let _ = (items, to, moving);
+        None
+    }
+}
+
+/// The Recycle Bin, as the desktop knows it.
+pub const BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+
+thread_local! {
+    /// The files come from this thread itself.
+    static DRAGGING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The files of a drag, if they are on a drive.
+fn files_in(data: &IDataObject) -> Option<Vec<PathBuf>> {
+    const CF_HDROP: u16 = 15;
+    let format = FORMATETC {
+        cfFormat: CF_HDROP,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    // SAFETY: the medium is of the kind that was asked for, is copied while it is locked, and is
+    // released once.
+    let bytes = unsafe {
+        let mut medium = data.GetData(&format).ok()?;
+        let block = medium.u.hGlobal;
+        let source = GlobalLock(block);
+        let bytes = (!source.is_null())
+            .then(|| std::slice::from_raw_parts(source.cast::<u8>(), GlobalSize(block)).to_vec());
+        let _ = GlobalUnlock(block);
+        ReleaseStgMedium(&mut medium);
+        bytes?
+    };
+    ops::decode_files(&bytes).filter(|items| !items.is_empty())
+}
+
+/// Whether the files stay where they are after the drop. An archive program, for one, removes them
+/// as soon as it hears that it is over.
+fn files_stay(data: &IDataObject) -> bool {
+    // SAFETY: the interface is alive.
+    let patient = data
+        .cast::<IDataObjectAsyncCapability>()
+        .and_then(|source| unsafe { source.GetAsyncMode() })
+        .is_ok_and(|patient| patient.as_bool());
+    patient || DRAGGING.get()
+}
+
+/// Until it is finished, while the windows of this thread go on.
+fn wait_for(progress: &Progress) {
+    let mut msg = MSG::default();
+    while !progress.finished.load(Ordering::Relaxed) {
+        // SAFETY: `msg` is a valid out-pointer; dispatching a message we just received is sound.
+        unsafe {
+            MsgWaitForMultipleObjects(None, false, 30, QS_ALLINPUT);
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
     }
 }
 
@@ -58,9 +137,12 @@ fn drop_target(folder: &Path) -> Result<IDropTarget> {
 pub fn drag(hwnd: HWND, items: &[PathBuf]) -> Result<DROPEFFECT> {
     let data = data_object(items)?;
     let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+    DRAGGING.set(true);
     // SAFETY: the data object is alive. Without a source of our own, the shell provides one,
     // with the usual picture under the pointer.
-    unsafe { SHDoDragDrop(Some(hwnd), &data, None, allowed) }
+    let result = unsafe { SHDoDragDrop(Some(hwnd), &data, None, allowed) };
+    DRAGGING.set(false);
+    result
 }
 
 /// OLE calls a drop target only on the thread that registered it, and `Agile = false` keeps
@@ -91,6 +173,8 @@ struct Target {
     folder: RefCell<Option<(PathBuf, Option<IDropTarget>)>>,
     helper: Option<IDropTargetHelper>,
     allowed: Cell<DROPEFFECT>,
+    /// Windows shows a menu then.
+    right: Cell<bool>,
 }
 
 /// Registered until dropped.
@@ -109,6 +193,7 @@ impl Registration {
                 folder: RefCell::default(),
                 helper,
                 allowed: Cell::default(),
+                right: Cell::default(),
             }))
             .into();
             RegisterDragDrop(hwnd, &target)?;
@@ -173,6 +258,21 @@ impl Target {
         }
     }
 
+    /// `None` if the folder has to do it itself.
+    fn receive(&self, data: &IDataObject, to: &Path, effect: DROPEFFECT) -> Option<DROPEFFECT> {
+        let moving = effect == DROPEFFECT_MOVE;
+        let known = to.is_dir() || (moving && to.as_os_str() == BIN);
+        if self.right.get() || !(moving || effect == DROPEFFECT_COPY) || !known {
+            return None;
+        }
+        let progress = self.zone.upgrade()?.receive(files_in(data)?, to.into(), moving)?;
+        if !files_stay(data) {
+            wait_for(&progress);
+        }
+        // Whoever hears of a move removes the files, and that has been done.
+        Some(if moving { DROPEFFECT_NONE } else { DROPEFFECT_COPY })
+    }
+
     fn finish(&self) {
         self.data.replace(None);
         if let Some(zone) = self.zone.upgrade() {
@@ -190,6 +290,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         self.data.replace(data.cloned());
+        self.right.set(keys.contains(MK_RBUTTON));
         // SAFETY: OLE passes a valid in/out pointer; the helper is alive.
         unsafe {
             self.allowed.set(*effect);
@@ -246,10 +347,13 @@ impl IDropTarget_Impl for DropTarget_Impl {
             }
             let folder = self.folder.take();
             let own = self.zone.upgrade().is_some_and(|zone| zone.take(self.client(at)));
-            if let (Some((_, Some(target))), Some(data)) = (folder, data.as_ref()) {
+            if let (Some((path, Some(target))), Some(data)) = (folder, data.as_ref()) {
                 if own || result == DROPEFFECT_NONE {
                     result = DROPEFFECT_NONE;
                     let _ = target.DragLeave();
+                } else if let Some(done) = self.receive(data, &path, result) {
+                    let _ = target.DragLeave();
+                    result = done;
                 } else {
                     result = *effect;
                     if let Err(error) = target.Drop(data, keys, *at, &mut result) {

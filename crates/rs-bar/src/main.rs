@@ -36,6 +36,7 @@ mod sounds;
 mod spaces;
 mod status;
 mod switcher;
+mod takeover;
 mod telemetry;
 mod toasts;
 mod tooltip;
