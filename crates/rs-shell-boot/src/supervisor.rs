@@ -15,6 +15,7 @@ use std::{
 use anyhow::{Context, bail};
 use rs_ipc::{
     config::Config,
+    handle::Handle,
     pipe::pipe_name,
     protocol::{
         Component, ComponentState, ComponentStatus, Event, LauncherPage, PROTOCOL_VERSION,
@@ -25,6 +26,7 @@ use rs_ipc::{
 use rs_ui::window::{Window, WindowHandler, WindowOptions, run_message_loop};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    System::Threading::PROCESS_CREATION_FLAGS,
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -41,6 +43,7 @@ use windows::Win32::{
 use crate::{
     autorun,
     child::Child,
+    job::Job,
     policy::{Decision, RestartPolicy},
     recovery::{self, Running, Shared},
     setup, update,
@@ -56,6 +59,11 @@ const UPDATE_TIMER: usize = 4;
 const FIRST_LOOK: u32 = 30 * 1000;
 /// Then every two hours. It is one small question to GitHub.
 const LOOK_INTERVAL: u32 = 2 * 60 * 60 * 1000;
+const READY_TIMER: usize = 5;
+/// The screen of the sign-in does not wait longer than this for the desktop, in milliseconds.
+const READY_LIMIT: u32 = 4000;
+/// Before each program that is started ahead.
+const REHEARSAL_DELAY: Duration = Duration::from_millis(1200);
 const EXPLORER_TIMER: usize = 3;
 /// Windows starts explorer.exe again when it crashes. It gets this long, in milliseconds.
 const EXPLORER_GRACE: u32 = 3000;
@@ -126,6 +134,10 @@ struct Supervisor {
     app_host: RefCell<Option<Child>>,
     /// When Start was opened without knowing whether the key was part of a shortcut.
     guessed: Cell<Option<Instant>>,
+    /// Who has not drawn anything yet, while the sign-in waits for them.
+    unready: RefCell<Vec<Component>>,
+    /// Startup programs come after that.
+    autorun: Cell<bool>,
 }
 
 pub fn run(mode: RunMode, autorun: bool) -> anyhow::Result<()> {
@@ -134,9 +146,6 @@ pub fn run(mode: RunMode, autorun: bool) -> anyhow::Result<()> {
     }
     let shared = Arc::new(Shared::new(mode).context("could not create the job object")?);
 
-    if mode == RunMode::Shell {
-        warm_up();
-    }
     // Before anything that could go wrong, so there is always a way out.
     start_panic_hotkey(Arc::clone(&shared))?;
 
@@ -149,6 +158,8 @@ pub fn run(mode: RunMode, autorun: bool) -> anyhow::Result<()> {
         page: Cell::new(LauncherPage::Start),
         blind: Cell::new(None),
         guessed: Cell::new(None),
+        unready: RefCell::default(),
+        autorun: Cell::new(autorun),
         app_host: RefCell::default(),
         explorer: RefCell::default(),
         next_page: Cell::new(None),
@@ -194,22 +205,32 @@ pub fn run(mode: RunMode, autorun: bool) -> anyhow::Result<()> {
     tracing::info!(mode = mode.as_arg(), pipe, "supervisor ready");
 
     if mode == RunMode::Shell {
-        recovery::signal_shell_ready();
-    }
-    for (index, spec) in COMPONENTS.iter().enumerate() {
-        match spec.lifetime {
-            Lifetime::Always => supervisor.start(hwnd, index),
-            Lifetime::ShellOnly if mode == RunMode::Shell => supervisor.start(hwnd, index),
-            Lifetime::ShellOnly | Lifetime::OnDemand => {}
+        supervisor.unready.replace(vec![Component::Desktop, Component::Bar]);
+        // SAFETY: `hwnd` is our live window and no callback is passed.
+        if unsafe { SetTimer(Some(hwnd), READY_TIMER, READY_LIMIT, None) } == 0 {
+            supervisor.show_desktop(hwnd);
         }
     }
+    let wanted = COMPONENTS.iter().enumerate().filter(|(_, spec)| match spec.lifetime {
+        Lifetime::Always => true,
+        Lifetime::ShellOnly => mode == RunMode::Shell,
+        Lifetime::OnDemand => false,
+    });
+    // At the same time: a virus scanner may keep each of them for a while.
+    std::thread::scope(|scope| {
+        let (shared, args) = (&*shared, ["--mode", mode.as_arg(), "--pipe", &pipe]);
+        let started: Vec<_> = wanted
+            .map(|(index, spec)| (index, scope.spawn(move || create(spec.exe, &args, &shared.job))))
+            .collect();
+        for (index, thread) in started {
+            let created = thread.join().unwrap_or_else(|_| Err(anyhow::anyhow!("it panicked")));
+            supervisor.adopt(hwnd, index, created);
+        }
+    });
     register_launcher_hotkeys(hwnd, mode);
     if mode == RunMode::DryRun && !supervisor.watch_explorer(hwnd) {
         // SAFETY: `hwnd` is our live window and no callback is passed.
         unsafe { SetTimer(Some(hwnd), EXPLORER_TIMER, EXPLORER_GRACE, None) };
-    }
-    if autorun && mode == RunMode::Shell {
-        autorun::start();
     }
     // SAFETY: `hwnd` is our live window and no callback is passed.
     unsafe { SetTimer(Some(hwnd), PING_TIMER, PING_INTERVAL.as_millis() as u32, None) };
@@ -222,21 +243,22 @@ pub fn run(mode: RunMode, autorun: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Virus scanners look at a program when it is opened for the first time after a start, one after the
-/// other. Opened here, all are looked at while the first one starts already. The last ones are those
-/// that somebody wants soon.
-fn warm_up() {
-    let folder = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
-    let Some(folder) = folder else { return };
-    for (name, wait) in [("rs-bar.exe", 0), ("rs-launcher.exe", 1500), ("rs-files.exe", 2500)] {
-        let program = folder.join(name);
-        let read = move || {
-            std::thread::sleep(Duration::from_millis(wait));
-            drop(std::fs::read(program));
-        };
-        if let Err(error) = std::thread::Builder::new().name("warm-up".into()).spawn(read) {
-            tracing::warn!(%error, "could not start a thread");
+/// Those that somebody wants soon.
+fn rehearse(shared: Arc<Shared>) {
+    let work = move || {
+        for exe in ["rs-launcher.exe", "rs-files.exe"] {
+            // The desktop still fetches its icons.
+            std::thread::sleep(REHEARSAL_DELAY);
+            let done = component_path(exe)
+                .map_err(anyhow::Error::from)
+                .and_then(|path| Ok(Child::rehearse(&path, &shared.job)?));
+            if let Err(error) = done {
+                tracing::debug!(%error, exe, "could not start it ahead");
+            }
         }
+    };
+    if let Err(error) = std::thread::Builder::new().name("rehearse".into()).spawn(work) {
+        tracing::warn!(%error, "could not start a thread");
     }
 }
 
@@ -284,6 +306,10 @@ impl WindowHandler for Supervisor {
             WM_APP_IPC => self.drain_inbox(hwnd),
             WM_APP_CHILD_EXITED => self.child_exited(hwnd, w.0 as u32),
             WM_TIMER if w.0 == PING_TIMER => self.ping(),
+            WM_TIMER if w.0 == READY_TIMER => {
+                tracing::warn!(missing = ?self.unready.borrow(), "not waiting any longer");
+                self.show_desktop(hwnd);
+            }
             WM_TIMER if w.0 == UPDATE_TIMER => {
                 // SAFETY: `hwnd` is our live window and no callback is passed.
                 unsafe { SetTimer(Some(hwnd), UPDATE_TIMER, LOOK_INTERVAL, None) };
@@ -343,6 +369,29 @@ impl Supervisor {
         }
     }
 
+    fn is_ready(&self, hwnd: HWND, component: Component) {
+        let mut unready = self.unready.borrow_mut();
+        let before = unready.len();
+        unready.retain(|waiting| *waiting != component);
+        if unready.is_empty() && before > 0 {
+            drop(unready);
+            self.show_desktop(hwnd);
+        }
+    }
+
+    /// Windows takes its own screen away. Until then nobody sees how things appear one by one.
+    fn show_desktop(&self, hwnd: HWND) {
+        // SAFETY: `hwnd` is our live window. There may be no timer, which is fine.
+        let _ = unsafe { KillTimer(Some(hwnd), READY_TIMER) };
+        self.unready.take();
+        recovery::signal_shell_ready();
+        tracing::info!(age = ?rs_ui::view::process_age(), "the desktop is there");
+        if self.autorun.take() {
+            autorun::start();
+        }
+        rehearse(Arc::clone(&self.shared));
+    }
+
     fn tell_bar(&self, event: Event) {
         for (&client, &component) in self.clients.borrow().iter() {
             if component == Component::Bar {
@@ -355,22 +404,27 @@ impl Supervisor {
         if self.shared.is_leaving() {
             return;
         }
+        let Some(spec) = COMPONENTS.get(index) else { return };
+        let mut args = vec!["--mode", self.shared.mode.as_arg(), "--pipe", &self.pipe];
+        if spec.component == Component::Launcher {
+            match self.page.get() {
+                LauncherPage::Start => {}
+                LauncherPage::Search => args.push("--search"),
+                LauncherPage::Run => args.push("--run"),
+            }
+        }
+        self.adopt(hwnd, index, create(spec.exe, &args, &self.shared.job));
+    }
+
+    /// Watches over a component from now on, or deals with its failure.
+    fn adopt(&self, hwnd: HWND, index: usize, created: anyhow::Result<(u32, Handle)>) {
         let spawned = {
             let mut slots = self.slots.borrow_mut();
             let Some(slot) = slots.get_mut(index) else { return };
-            let mut args = vec!["--mode", self.shared.mode.as_arg(), "--pipe", &self.pipe];
-            if slot.spec.component == Component::Launcher {
-                match self.page.get() {
-                    LauncherPage::Start => {}
-                    LauncherPage::Search => args.push("--search"),
-                    LauncherPage::Run => args.push("--run"),
-                }
-            }
-            let result =
-                component_path(slot.spec.exe).map_err(anyhow::Error::from).and_then(|exe| {
-                    Child::spawn(&exe, &args, &self.shared.job, hwnd, WM_APP_CHILD_EXITED)
-                        .with_context(|| format!("could not start {}", exe.display()))
-                });
+            let result = created.and_then(|(pid, process)| {
+                Child::watch(pid, process, hwnd, WM_APP_CHILD_EXITED)
+                    .context("could not watch a component")
+            });
             slot.missed_pings = 0;
             slot.restart_delay = Duration::ZERO;
             match result {
@@ -606,6 +660,7 @@ impl Supervisor {
                     slot.missed_pings = 0;
                 }
             }
+            Request::Ready => self.is_ready(hwnd, component),
             Request::Reserve(reservation) => {
                 if let Ok(mut reservations) = self.shared.reservations.lock() {
                     reservations.push((pid, reservation));
@@ -739,6 +794,13 @@ fn keep_windows_start_closed() {
 
 fn forget_pressed_keys() {
     let _ = other_key_pressed();
+}
+
+/// Starts a component, on any thread.
+fn create(exe: &str, args: &[&str], job: &Job) -> anyhow::Result<(u32, Handle)> {
+    let path = component_path(exe)?;
+    Child::create(&path, args, job, PROCESS_CREATION_FLAGS(0))
+        .with_context(|| format!("could not start {}", path.display()))
 }
 
 /// Components live next to this executable.

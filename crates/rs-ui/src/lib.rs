@@ -56,6 +56,8 @@ pub mod painter;
 pub mod programs;
 #[cfg(feature = "kit")]
 mod reader;
+#[cfg(feature = "kit")]
+mod recorder;
 pub mod redirect;
 pub mod shell;
 #[cfg(feature = "kit")]

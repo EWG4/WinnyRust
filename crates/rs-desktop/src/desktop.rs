@@ -4,22 +4,24 @@
 
 use std::{
     cell::RefCell,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::{self, Receiver},
+    thread::JoinHandle,
 };
 
 use anyhow::Context;
 use rs_ipc::{
     client::{Client, ClientEvent},
-    config::Config,
+    config::{Config, DesktopConfig},
     protocol::{Component, Event, Request},
     slideshow,
 };
 use rs_ui::{
-    backdrop::Fit,
-    gdi::Brush,
+    backdrop::{self, Fit},
+    gdi::{Brush, Canvas},
     host,
-    view::request_repaint,
+    view::{process_age, request_repaint},
     window::{Window, WindowHandler, WindowOptions, run_message_loop},
 };
 use windows::{
@@ -27,9 +29,10 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
             BeginPaint, EndPaint, EnumDisplayMonitors, FillRect, HDC, HMONITOR, PAINTSTRUCT,
-            SetViewportOrgEx,
+            SetViewportOrgEx, UpdateWindow,
         },
         System::{
+            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
             Ole::OleInitialize,
             Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
         },
@@ -104,6 +107,40 @@ struct Desktop {
     ipc: Client,
     inbox: Receiver<ClientEvent>,
     icons: RefCell<Option<IconWindow>>,
+    /// Decoded while everything else started, for the first time the window is painted.
+    early: RefCell<Vec<Early>>,
+}
+
+/// The wallpaper of one monitor.
+struct Early {
+    monitor: RECT,
+    path: PathBuf,
+    pixels: Vec<u32>,
+}
+
+/// Reads the wallpaper on a thread of its own, which is what takes longest at the start.
+fn read_ahead(config: &DesktopConfig) -> Option<JoinHandle<Vec<Early>>> {
+    let (path, color, fit) = (wallpaper::path(config)?, wallpaper::color(config), Fit::chosen());
+    let read = move || {
+        // SAFETY: COM for this short-lived thread; paired below.
+        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let read = |monitor| {
+            // A problem is reported when it is tried again.
+            let pixels = backdrop::wallpaper_pixels(&path, monitor, fit, color).ok()?;
+            Some(Early { monitor, path: path.clone(), pixels })
+        };
+        let all = monitors().into_iter().filter_map(read).collect();
+        if com.is_ok() {
+            // SAFETY: pairs with the successful call above; no object is left.
+            unsafe { CoUninitialize() };
+        }
+        all
+    };
+    std::thread::Builder::new()
+        .name("wallpaper".into())
+        .spawn(read)
+        .inspect_err(|error| tracing::warn!(%error, "could not start a thread"))
+        .ok()
 }
 
 /// The rectangle around all monitors. Its origin is negative if one is left of or above the
@@ -121,6 +158,7 @@ fn virtual_screen() -> RECT {
 }
 
 pub fn run(config: Config, pipe: &str) -> anyhow::Result<()> {
+    let early = read_ahead(&config.desktop);
     // For the pictures, and for dragging files.
     // SAFETY: this thread lives as long as the process, so OLE is never uninitialized while an
     // object is in use.
@@ -140,8 +178,13 @@ pub fn run(config: Config, pipe: &str) -> anyhow::Result<()> {
     })
     .context("could not connect to rs-shell-boot")?;
 
-    let desktop =
-        Rc::new(Desktop { config: RefCell::new(config), ipc, inbox, icons: RefCell::default() });
+    let desktop = Rc::new(Desktop {
+        config: RefCell::new(config),
+        ipc,
+        inbox,
+        icons: RefCell::default(),
+        early: RefCell::default(),
+    });
     let window = Window::create(
         &WindowOptions {
             class: "rs-desktop",
@@ -163,10 +206,22 @@ pub fn run(config: Config, pipe: &str) -> anyhow::Result<()> {
     let icons = IconWindow::create(hwnd, &desktop.config.borrow())
         .inspect_err(|error| tracing::error!("no icons: {error:#}"))
         .ok();
+    if let Some(Ok(early)) = early.map(JoinHandle::join) {
+        desktop.early.replace(early);
+    }
+    // Both at once, instead of whenever the messages for it arrive.
+    // SAFETY: our own live window.
+    let _ = unsafe { UpdateWindow(hwnd) };
+    if let Some(icons) = &icons {
+        icons.draw_now();
+    }
     desktop.icons.replace(icons);
+    if let Err(error) = desktop.ipc.send(Request::Ready) {
+        tracing::warn!(%error, "could not reach rs-shell-boot");
+    }
     desktop.wait_for_next(hwnd);
     desktop.drain_inbox(hwnd);
-    tracing::info!(rect = ?virtual_screen(), "desktop ready");
+    tracing::info!(rect = ?virtual_screen(), age = ?process_age(), "desktop ready");
     run_message_loop().context("the message loop failed")?;
     Ok(())
 }
@@ -218,6 +273,19 @@ impl WindowHandler for Desktop {
 }
 
 impl Desktop {
+    fn take_early(&self, path: &Path, monitor: RECT) -> Option<Canvas> {
+        let mut early = self.early.borrow_mut();
+        let index = early.iter().position(|one| one.monitor == monitor && one.path == path)?;
+        let pixels = early.swap_remove(index).pixels;
+        let (width, height) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
+        let mut canvas = Canvas::new(width, height).ok()?;
+        if canvas.pixels().len() != pixels.len() {
+            return None;
+        }
+        canvas.pixels().copy_from_slice(&pixels);
+        Some(canvas)
+    }
+
     /// Decodes the picture, shows it and frees it again. DWM keeps what is on the screen, so
     /// this is rare: at the start, and when the monitors or the wallpaper change.
     fn paint(&self, hwnd: HWND) {
@@ -240,6 +308,9 @@ impl Desktop {
                     bottom: monitor.bottom - origin.top,
                 };
                 let image = picture.as_ref().and_then(|path| {
+                    if let Some(image) = self.take_early(path, monitor) {
+                        return Some(image);
+                    }
                     rs_ui::backdrop::load_wallpaper(path, monitor, 1, fit, back)
                         .inspect_err(|error| {
                             tracing::warn!(%error, path = %path.display(), "no wallpaper");

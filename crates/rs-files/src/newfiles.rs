@@ -4,8 +4,8 @@ use windows::{
     Win32::{
         Foundation::ERROR_SUCCESS,
         System::Registry::{
-            HKEY, HKEY_CLASSES_ROOT, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
-            RegQueryValueExW,
+            HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW,
+            RegOpenKeyExW, RegQueryValueExW,
         },
     },
     core::{HSTRING, PWSTR},
@@ -100,10 +100,16 @@ fn contents(key: &Key) -> Option<Contents> {
 pub fn list() -> Vec<Template> {
     // Folders, shortcuts and text files are always offered.
     const KNOWN: [&str; 4] = [".lnk", ".txt", ".library-ms", ".contact"];
-    let Some(root) = open(HKEY_CLASSES_ROOT, "") else { return Vec::new() };
-    let mut found = Vec::new();
-    for extension in names(&root).into_iter().filter(|name| name.starts_with('.')) {
-        if KNOWN.contains(&extension.to_lowercase().as_str()) {
+    let mut found: Vec<Template> = Vec::new();
+    // What HKEY_CLASSES_ROOT puts together from both, only much slower.
+    let roots = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE];
+    let roots = roots.map(|hive| open(hive, r"Software\Classes"));
+    let all =
+        roots.iter().flatten().flat_map(|root| names(root).into_iter().map(move |n| (root, n)));
+    for (root, extension) in all.filter(|(_, name)| name.starts_with('.')) {
+        if KNOWN.contains(&extension.to_lowercase().as_str())
+            || found.iter().any(|known| known.extension.eq_ignore_ascii_case(&extension))
+        {
             continue;
         }
         let Some(key) = open(root.0, &extension) else { continue };
@@ -132,5 +138,17 @@ mod tests {
         let found = list();
         println!("{found:?}");
         assert!(found.iter().all(|new| new.extension.starts_with('.') && !new.title.is_empty()));
+        // Everything Windows knows is there.
+        let Some(root) = open(windows::Win32::System::Registry::HKEY_CLASSES_ROOT, "") else {
+            return;
+        };
+        for extension in names(&root).into_iter().filter(|name| name.starts_with('.')) {
+            let new = open(root.0, &format!(r"{extension}\ShellNew"));
+            let is_offered = new.and_then(|new| contents(&new)).is_some();
+            let is_found = found.iter().any(|new| new.extension.eq_ignore_ascii_case(&extension));
+            let is_known = [".lnk", ".txt", ".library-ms", ".contact"]
+                .contains(&extension.to_lowercase().as_str());
+            assert!(!is_offered || is_found || is_known, "{extension}");
+        }
     }
 }

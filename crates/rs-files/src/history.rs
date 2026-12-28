@@ -81,39 +81,47 @@ fn score(visit: &Visit, now: u64) -> u32 {
     visit.count.saturating_mul(weight)
 }
 
-fn file() -> std::io::Result<PathBuf> {
+const HISTORY: &str = "history";
+const LINKS: &str = "links";
+
+/// Where a shortcut leads, by its name and when it was written.
+type Links = HashMap<(String, u64), String>;
+
+fn file(name: &str) -> std::io::Result<PathBuf> {
     // Tests must not change what the user has opened.
     if cfg!(test) {
-        return Ok(std::env::temp_dir().join(format!("rs-history-{}.bin", std::process::id())));
+        return Ok(std::env::temp_dir().join(format!("rs-{name}-{}.bin", std::process::id())));
     }
-    Ok(rs_ipc::paths::data_dir()?.join("cache").join("history.bin"))
+    Ok(rs_ipc::paths::data_dir()?.join("cache").join(format!("{name}.bin")))
+}
+
+fn read_file<T: for<'a> Deserialize<'a>>(name: &str) -> Option<T> {
+    let bytes = std::fs::read(file(name).ok()?).ok()?;
+    let (version, rest) = postcard::take_from_bytes::<u32>(&bytes).ok()?;
+    (version == VERSION).then(|| postcard::from_bytes(rest).ok()).flatten()
+}
+
+fn write_file(name: &str, what: &impl Serialize) -> std::io::Result<()> {
+    let file = file(name)?;
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut bytes = postcard::to_stdvec(&VERSION).map_err(std::io::Error::other)?;
+    bytes.extend(postcard::to_stdvec(what).map_err(std::io::Error::other)?);
+    let temporary = file.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&temporary, bytes)?;
+    std::fs::rename(&temporary, &file)
 }
 
 fn load() -> History {
-    let read = || {
-        let bytes = std::fs::read(file().ok()?).ok()?;
-        let (version, rest) = postcard::take_from_bytes::<u32>(&bytes).ok()?;
-        (version == VERSION).then(|| postcard::from_bytes(rest).ok()).flatten()
-    };
-    read().unwrap_or_default()
+    read_file(HISTORY).unwrap_or_default()
 }
 
 /// Other windows may have written since, so everything is read again before each change.
 fn change(body: impl FnOnce(&mut History)) {
     let mut history = load();
     body(&mut history);
-    let write = || {
-        let file = file()?;
-        if let Some(folder) = file.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        let mut bytes = postcard::to_stdvec(&VERSION).map_err(std::io::Error::other)?;
-        bytes.extend(postcard::to_stdvec(&history).map_err(std::io::Error::other)?);
-        let temporary = file.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temporary, bytes)?;
-        std::fs::rename(&temporary, &file)
-    };
-    if let Err(error) = write() {
+    if let Err(error) = write_file(HISTORY, &history) {
         tracing::warn!(%error, "could not save what was opened");
     }
 }
@@ -159,10 +167,18 @@ fn shortcuts() -> Vec<Shortcut> {
     links.retain(|link| link.extension() == "lnk");
     links.sort_by_key(|link| std::cmp::Reverse(link.modified));
     links.truncate(MOST);
-    links
+    // Windows takes a while for each of them, and most are the same as the last time.
+    let known: Links = read_file(LINKS).unwrap_or_default();
+    let mut now: Links = HashMap::with_capacity(links.len());
+    let found = links
         .into_iter()
         .filter_map(|link| {
-            let (target, _) = redirect::read_link(&link.path.display().to_string()).ok()?;
+            let key = (link.name.clone(), link.modified);
+            let target = match known.get(&key) {
+                Some(target) => target.clone(),
+                None => redirect::read_link(&link.path.display().to_string()).ok()?.0,
+            };
+            now.insert(key, target.clone());
             let target = PathBuf::from(target);
             target.is_absolute().then_some(Shortcut {
                 file: link.path,
@@ -170,7 +186,13 @@ fn shortcuts() -> Vec<Shortcut> {
                 time: link.modified,
             })
         })
-        .collect()
+        .collect();
+    if now != known
+        && let Err(error) = write_file(LINKS, &now)
+    {
+        tracing::debug!(%error, "could not keep the targets");
+    }
+    found
 }
 
 /// On a drive that is built in and answers quickly.
@@ -354,7 +376,7 @@ mod tests {
         set_favorite(std::slice::from_ref(&path), false);
         let known = read();
         assert!(!known.recent.iter().chain(&known.favorites).any(|entry| entry.path == path));
-        std::fs::remove_file(file().unwrap()).unwrap();
+        std::fs::remove_file(file(HISTORY).unwrap()).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(read().often.iter().filter(|entry| entry.path == folder).count(), 0);
     }

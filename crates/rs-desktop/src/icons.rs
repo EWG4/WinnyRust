@@ -79,6 +79,9 @@ const WM_APP_ARRIVED: u32 = WM_APP + 4;
 const TRIM_TIMER: usize = 1;
 const TRIM_DELAY: u32 = 8_000;
 const JOIN_TIMER: usize = 2;
+const CHECK_TIMER: usize = 3;
+/// Before the pictures from the last time are asked for again.
+const CHECK_DELAY: u32 = 12_000;
 /// How long an icon has to be held over another one until both go into a folder. Shorter, and
 /// folders would be made by accident while icons are moved around.
 const JOIN_DELAY: u32 = 260;
@@ -120,6 +123,8 @@ pub struct Icons {
     pictures: RefCell<HashMap<String, Option<Icon>>>,
     /// Pictures from the last time. They are shown at once, and asked for again.
     from_before: RefCell<HashSet<String>>,
+    /// Not right after the start, when the computer has enough to do.
+    checks: Cell<bool>,
     /// Pictures have changed since they were written down.
     unsaved: Cell<bool>,
     /// Icons without a picture in this frame.
@@ -247,6 +252,7 @@ impl IconWindow {
             [FOLDERID_Desktop, FOLDERID_PublicDesktop].iter().filter_map(known).collect();
         let icons = Rc::new(Icons::new(below, folders, Saved::load(), AppFolders::load()));
         icons.remember(kept::load(PICTURES));
+        icons.checks.set(false);
         let screen = screen();
         let options = ViewOptions {
             class: "rs-desktop-icons",
@@ -273,7 +279,12 @@ impl IconWindow {
         let created = Self { window, _drops: drops, _watches: watches };
         created.apply(config);
         // SAFETY: our own live window.
-        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if SetTimer(Some(hwnd), CHECK_TIMER, CHECK_DELAY, None) == 0 {
+                icons.checks.set(true);
+            }
+        }
         created.place();
         Ok(created)
     }
@@ -291,6 +302,10 @@ impl IconWindow {
         }
         shell::replace_explorer(config.files.replace_explorer);
         icons.refresh();
+    }
+
+    pub fn draw_now(&self) {
+        self.window.draw_now();
     }
 
     /// Covers the main screen, whatever its size is now.
@@ -323,6 +338,7 @@ impl Icons {
             focus: Cell::new(None),
             pictures: RefCell::default(),
             from_before: RefCell::default(),
+            checks: Cell::new(true),
             unsaved: Cell::new(false),
             missing: Cell::new(0),
             began: Cell::new(Some(Instant::now())),
@@ -837,7 +853,8 @@ impl Icons {
         let preview = entry.has_preview() && !entry.is_shell;
         let load = |key: String, preview: bool| {
             let known = self.pictures.borrow().get(&key).cloned();
-            if known.is_some() && !self.from_before.borrow_mut().remove(&key) {
+            let is_checked = !self.checks.get() || !self.from_before.borrow_mut().remove(&key);
+            if known.is_some() && is_checked {
                 return known.flatten();
             }
             let known = known.flatten();
@@ -1875,6 +1892,12 @@ impl View for Icons {
                 self.joining.set(self.partner.get().is_some());
                 self.repaint();
             }
+            WM_TIMER if w.0 == CHECK_TIMER => {
+                // SAFETY: our own live window.
+                let _ = unsafe { KillTimer(Some(hwnd), CHECK_TIMER) };
+                self.checks.set(true);
+                self.repaint();
+            }
             WM_TIMER if w.0 == TRIM_TIMER => {
                 self.keep_pictures();
                 // Everything is on the screen. What it took to get there goes back to Windows.
@@ -2219,6 +2242,43 @@ mod tests {
             assert!(!unsafe { IsWindow(hwnd) }.as_bool(), "really gone");
             println!("   closed: {:.1} MB", memory());
         }
+    }
+
+    /// `cargo test --release -p rs-desktop -- --ignored --nocapture pointer_cost`
+    #[test]
+    #[ignore = "a measurement"]
+    fn pointer_cost() {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEMOVE};
+        let folders = [FOLDERID_Desktop, FOLDERID_PublicDesktop].iter().filter_map(known).collect();
+        let (icons, window) = window(folders);
+        for _ in 0..40 {
+            window.draw_now();
+            std::thread::sleep(Duration::from_millis(20));
+            icons.take_answers();
+        }
+        let count = icons.entries.borrow().len();
+        let mut times = Vec::new();
+        for turn in 0..30 {
+            let place = icons.grid().place(icons.cells.borrow()[turn % count]).center();
+            let scale = window.scale();
+            let at = ((place.1 * scale) as isize) << 16 | (place.0 * scale) as isize;
+            // SAFETY: our own live window on this thread; no pointers are passed.
+            unsafe { SendMessageW(window.hwnd(), WM_MOUSEMOVE, None, Some(LPARAM(at))) };
+            for _ in 0..12 {
+                let start = Instant::now();
+                window.draw_now();
+                times.push(start.elapsed().as_secs_f64() * 1e3);
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
+        let total: f64 = times.iter().sum();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{count} icons: {:.3} ms in the middle, {:.3} slowest, {:.1} ms for one icon",
+            times[times.len() / 2],
+            times[times.len() - 1],
+            total / 30.0
+        );
     }
 
     /// `RS_PICTURES=folder cargo test -p rs-desktop -- --ignored pictures`

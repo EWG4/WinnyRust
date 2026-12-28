@@ -36,8 +36,8 @@ const RUN_ONCE: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
 /// Where Task Manager and Settings remember what the user turned off.
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
 
-/// Lets the desktop and the bar appear first.
-const INITIAL_DELAY: Duration = Duration::from_secs(2);
+/// After the desktop and the bar have appeared, which still have some icons to fetch.
+const INITIAL_DELAY: Duration = Duration::from_secs(1);
 /// Between two programs, so that they do not all fight for the disk at once.
 const PAUSE: Duration = Duration::from_millis(250);
 

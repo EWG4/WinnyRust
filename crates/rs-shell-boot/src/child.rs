@@ -7,9 +7,10 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WPARAM},
         System::Threading::{
-            CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-            GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-            LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
+            CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
+            EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
             RegisterWaitForSingleObject, STARTUPINFOEXW, TerminateProcess, UnregisterWaitEx,
             UpdateProcThreadAttribute, WT_EXECUTEONLYONCE,
         },
@@ -37,6 +38,26 @@ impl Child {
         window: HWND,
         message: u32,
     ) -> windows::core::Result<Self> {
+        let (pid, process) = Self::create(exe, args, job, PROCESS_CREATION_FLAGS(0))?;
+        Self::watch(pid, process, window, message)
+    }
+
+    /// Virus scanners look at a program when it starts for the first time after a sign-in, and
+    /// only then: reading the file does not help. So this starts it and ends it before it has
+    /// done anything.
+    pub fn rehearse(exe: &Path, job: &Job) -> windows::core::Result<()> {
+        let (_, process) = Self::create(exe, &[], job, CREATE_SUSPENDED)?;
+        // SAFETY: the handle is valid and has full access, because we created the process.
+        unsafe { TerminateProcess(process.raw(), 0) }
+    }
+
+    /// Only starts it. This can take a while, and any thread can do it.
+    pub fn create(
+        exe: &Path,
+        args: &[&str],
+        job: &Job,
+        flags: PROCESS_CREATION_FLAGS,
+    ) -> windows::core::Result<(u32, Handle)> {
         // The arguments are our own switches and pipe names: no quotes or backslash runs that
         // would need escaping.
         let mut command = format!("\"{}\"", exe.display());
@@ -55,24 +76,22 @@ impl Child {
         // SAFETY: `command` is a mutable NUL-terminated buffer. `startup` is a STARTUPINFOEXW, as
         // EXTENDED_STARTUPINFO_PRESENT promises, and its attribute list outlives the call. On
         // success both returned handles are ours.
-        let process = unsafe {
+        unsafe {
             CreateProcessW(
                 &HSTRING::from(exe),
                 Some(PWSTR(command.as_mut_ptr())),
                 None,
                 None,
                 false,
-                EXTENDED_STARTUPINFO_PRESENT,
+                EXTENDED_STARTUPINFO_PRESENT | flags,
                 None,
                 PCWSTR::null(),
                 &startup.StartupInfo,
                 &mut info,
             )?;
             drop(Handle::from_raw(info.hThread));
-            Arc::new(Handle::from_raw(info.hProcess))
-        };
-        let wait = ExitWait::new(&process, window, message, info.dwProcessId)?;
-        Ok(Self { pid: info.dwProcessId, _wait: wait, process })
+            Ok((info.dwProcessId, Handle::from_raw(info.hProcess)))
+        }
     }
 
     /// Only waits for the end of a process that somebody else has started.

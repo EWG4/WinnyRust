@@ -4,7 +4,7 @@
 //! are depends on where something is drawn, because the taskbar, menus and windows can have
 //! different backgrounds: [`within`] says so.
 
-use std::cell::Cell;
+use std::{cell::Cell, sync::LazyLock};
 
 use rs_ipc::config::{self, Config, Design, Palette, UiConfig};
 use windows::{
@@ -283,10 +283,14 @@ pub fn background() -> Color {
 }
 
 fn luminance(color: Color) -> f32 {
-    let [_, r, g, b] = color.0.to_be_bytes().map(|channel| {
-        let value = f32::from(channel) / 255.0;
-        if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+    // Asked for many times in every frame.
+    static LINEAR: LazyLock<[f32; 256]> = LazyLock::new(|| {
+        std::array::from_fn(|channel| {
+            let value = channel as f32 / 255.0;
+            if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+        })
     });
+    let [_, r, g, b] = color.0.to_be_bytes().map(|channel| LINEAR[usize::from(channel)]);
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 

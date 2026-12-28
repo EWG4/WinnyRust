@@ -498,6 +498,8 @@ pub fn run(config: Config, mode: RunMode, pipe: &str) -> anyhow::Result<()> {
     app.follow_foreground();
     app.update_status();
     app.rebuild(hwnd);
+    app.bars().iter().for_each(|bar| bar.draw_now());
+    app.send(Request::Ready);
     if mode == RunMode::Shell {
         app.devices.replace(Some(sounds::Devices::listen(hwnd)));
         hotkeys::register(hwnd);
@@ -518,6 +520,7 @@ pub fn run(config: Config, mode: RunMode, pipe: &str) -> anyhow::Result<()> {
     tracing::info!(
         bars = app.bars.borrow().len(),
         windows = app.windows.borrow().len(),
+        age = ?rs_ui::view::process_age(),
         "bar ready"
     );
     run_message_loop().context("the message loop failed")?;

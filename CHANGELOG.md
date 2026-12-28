@@ -1,5 +1,25 @@
 # Changes
 
+## 0.3.3
+
+Lighter and faster, and it looks the same. Made with slower computers in mind.
+
+**Drawing**
+
+- Every window draws only what has changed. On a full desktop, moving the pointer over icons takes about 40 times less work than before.
+- The way windows open costs a fraction of what it did.
+
+**Start**
+
+- At the sign-in, Windows keeps its own screen until the desktop and the taskbar are ready, so everything appears at once instead of piece by piece.
+- The desktop and the taskbar start at the same time, and the wallpaper is read meanwhile.
+- The icons of the desktop come from the last time, and are checked once the computer is calm.
+
+**Programs**
+
+- Task Manager needs about a third of the work to open, Files and Settings about two thirds.
+- The programs themselves are a little smaller.
+
 ## 0.3.2
 
 **One file to install**

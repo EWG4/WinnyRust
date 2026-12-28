@@ -109,19 +109,42 @@ impl<'a> Canvas<'a> {
         };
     }
 
+    /// The same, wherever the origin is.
+    pub(crate) fn set_clip_in_pixels(&mut self, clip: RECT) {
+        self.clip = RECT {
+            left: clip.left.clamp(0, self.width),
+            top: clip.top.clamp(0, self.height),
+            right: clip.right.clamp(0, self.width),
+            bottom: clip.bottom.clamp(0, self.height),
+        };
+    }
+
+    fn is_clipped(&self) -> bool {
+        self.clip != RECT { left: 0, top: 0, right: self.width, bottom: self.height }
+    }
+
     /// Starts a frame with a finished picture.
     #[cfg(feature = "kit")]
     pub(crate) fn paste(&mut self, packed: &Packed) {
-        packed.copy_to(self.pixels);
+        if !self.is_clipped() {
+            return packed.copy_to(self.pixels);
+        }
+        let RECT { left, top, right, bottom } = self.clip;
+        for y in top..bottom {
+            let start = (y * self.width + left) as usize;
+            packed.copy_part(start, self.row(y, left, right));
+        }
     }
 
     /// Starts a frame with the same pixel everywhere.
     pub fn wipe(&mut self, pixel: u32) {
-        self.pixels.fill(pixel);
-    }
-
-    pub fn pixels(&self) -> &[u32] {
-        self.pixels
+        if !self.is_clipped() {
+            return self.pixels.fill(pixel);
+        }
+        let RECT { left, top, right, bottom } = self.clip;
+        for y in top..bottom {
+            self.row(y, left, right).fill(pixel);
+        }
     }
 
     #[cfg(test)]

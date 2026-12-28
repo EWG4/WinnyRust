@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Bump on ANY change to the types below: postcard encodes enum variants by index.
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const PROTOCOL_VERSION: u16 = 8;
 
 /// One message per pipe write (`PIPE_TYPE_MESSAGE`). Larger messages are a protocol error.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -101,6 +101,9 @@ pub enum Request {
     },
     /// Sent from the component's UI thread, so it proves that thread is alive.
     Pong,
+    /// The component has drawn itself for the first time. At the sign-in, Windows keeps its own
+    /// screen until the desktop and the bar have said so.
+    Ready,
     /// Queued before the space is taken.
     Reserve(Reservation),
     Release(Reservation),

@@ -39,10 +39,11 @@ use windows::{
                 VK_N, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
             },
             WindowsAndMessaging::{
-                FindWindowW, GetForegroundWindow, IsIconic, IsWindowVisible, PostMessageW,
-                PostQuitMessage, SIZE_MINIMIZED, SW_SHOW, SetTimer, ShowWindow, WA_INACTIVE,
-                WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP,
-                WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WS_EX_APPWINDOW,
+                FindWindowW, GetForegroundWindow, IsIconic, IsWindowVisible, KillTimer,
+                PostMessageW, PostQuitMessage, SIZE_MINIMIZED, SW_SHOW, SetTimer, ShowWindow,
+                WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+                WM_LBUTTONUP, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
+                WS_EX_APPWINDOW,
             },
         },
     },
@@ -72,6 +73,8 @@ const WM_APP_TRAY: u32 = WM_APP + 2;
 /// From another instance, which then ends.
 const WM_APP_SHOW: u32 = WM_APP + 3;
 const MEASURE_TIMER: usize = 1;
+const ARRANGE_TIMER: usize = 7;
+const ARRANGE_DELAY: u32 = 40;
 
 const TITLE: f32 = 50.0;
 const SIDEBAR: f32 = 190.0;
@@ -158,6 +161,8 @@ pub struct Tasks {
     title_zones: RefCell<Vec<Rect>>,
     worker: OnceCell<Worker>,
     answers: OnceCell<Receiver<Answer>>,
+    /// The lists are put together again in a moment.
+    arranges: Cell<bool>,
 }
 
 /// Brings the window of an instance that already runs to the front.
@@ -282,6 +287,7 @@ impl Tasks {
             title_zones: RefCell::default(),
             worker: OnceCell::new(),
             answers: OnceCell::new(),
+            arranges: Cell::new(false),
         }
     }
 
@@ -326,8 +332,12 @@ impl Tasks {
     }
 
     fn take_answers(&self) {
-        let Some(answers) = self.answers.get() else { return };
+        let (Some(answers), Some(worker)) = (self.answers.get(), self.worker.get()) else { return };
+        worker.looks();
+        let (mut some, mut waits) = (false, true);
         while let Ok(answer) = answers.try_recv() {
+            some = true;
+            waits &= matches!(answer, Answer::Details(..) | Answer::Icon(..));
             match answer {
                 Answer::Sample(sample, windows) => {
                     // The first measurement has nothing to compare with, so it knows no rates.
@@ -366,7 +376,19 @@ impl Tasks {
                 }
             }
         }
-        self.arrange();
+        if !some {
+            return;
+        }
+        if waits {
+            if self.arranges.replace(true) {
+                return;
+            }
+            // At the start there is one after the other for every process.
+            // SAFETY: our own live window, and no callback.
+            unsafe { SetTimer(Some(self.hwnd.get()), ARRANGE_TIMER, ARRANGE_DELAY, None) };
+        } else {
+            self.arrange();
+        }
     }
 
     /// Asks again for what changes rarely, more often while it is on the screen.
@@ -846,6 +868,12 @@ impl View for Tasks {
                     self.set_timer(interval);
                 }
                 self.measure();
+            }
+            WM_TIMER if w.0 == ARRANGE_TIMER => {
+                // SAFETY: our own live window.
+                let _ = unsafe { KillTimer(Some(hwnd), ARRANGE_TIMER) };
+                self.arranges.set(false);
+                self.arrange();
             }
             WM_ACTIVATE => {
                 let back = w.0 as u32 & 0xffff == WA_INACTIVE;

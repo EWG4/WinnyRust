@@ -3,7 +3,11 @@
 use std::{
     collections::HashMap,
     ffi::c_void,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
 };
 
 use rs_ui::{
@@ -110,12 +114,17 @@ struct Post {
     answers: Sender<Answer>,
     window: isize,
     message: u32,
+    /// Whether the window has been told already and has not looked yet.
+    told: Arc<AtomicBool>,
 }
 
 impl Post {
     fn send(&self, answer: Answer) -> bool {
         if self.answers.send(answer).is_err() {
             return false;
+        }
+        if self.told.swap(true, Ordering::AcqRel) {
+            return true;
         }
         let window = HWND(self.window as *mut _);
         // SAFETY: posting from another thread is allowed; no pointers are passed.
@@ -127,7 +136,7 @@ impl Post {
 impl Worker {
     pub fn start(hwnd: HWND, message: u32) -> std::io::Result<(Self, Receiver<Answer>)> {
         let (answers, results) = mpsc::channel();
-        let post = Post { answers, window: hwnd.0 as isize, message };
+        let post = Post { answers, window: hwnd.0 as isize, message, told: Arc::default() };
         let (ticks, tick_jobs) = mpsc::channel::<()>();
         let (lookups, lookup_jobs) = mpsc::channel::<Lookup>();
         let sender = post.clone();
@@ -184,6 +193,11 @@ impl Worker {
             }
         })?;
         Ok((Self { ticks, lookups, post }, results))
+    }
+
+    /// Has to be called before the answers are looked at.
+    pub fn looks(&self) {
+        self.post.told.store(false, Ordering::Release);
     }
 
     pub fn measure(&self) {
@@ -303,7 +317,7 @@ fn is_elevated(token: &Handle) -> Option<bool> {
 struct Accounts {
     names: HashMap<Vec<u8>, String>,
     /// Of processes that cannot be opened.
-    by_process: HashMap<u32, String>,
+    by_process: HashMap<u32, Option<String>>,
 }
 
 impl Accounts {
@@ -320,7 +334,7 @@ impl Accounts {
 
     fn of_process(&mut self, pid: u32) -> Option<String> {
         if let Some(name) = self.by_process.get(&pid) {
-            return Some(name.clone());
+            return name.clone();
         }
         let mut list: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
         let mut count = 0;
@@ -329,13 +343,13 @@ impl Accounts {
             WTSEnumerateProcessesW(None, 0, 1, &mut list, &mut count).ok()?;
             self.by_process.clear();
             for entry in std::slice::from_raw_parts(list, count as usize) {
-                if let Some(name) = self.name(entry.pUserSid) {
-                    self.by_process.insert(entry.ProcessId, name);
-                }
+                let name = self.name(entry.pUserSid);
+                self.by_process.insert(entry.ProcessId, name);
             }
             WTSFreeMemory(list.cast());
         }
-        self.by_process.get(&pid).cloned()
+        // Those that Windows says nothing about are not asked for again and again.
+        self.by_process.entry(pid).or_default().clone()
     }
 
     /// # Safety

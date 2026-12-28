@@ -68,6 +68,25 @@ impl Packed {
             }
         }
     }
+
+    /// Only the pixels from `start` on, as many as there is room for.
+    pub fn copy_part(&self, start: usize, to: &mut [u32]) {
+        match self {
+            Self::Pixels(pixels) => to.copy_from_slice(&pixels[start..start + to.len()]),
+            Self::Runs(runs) => {
+                let first = runs.partition_point(|&(end, _)| end as usize <= start);
+                let mut done = 0;
+                for &(end, pixel) in &runs[first..] {
+                    let until = (end as usize - start).min(to.len());
+                    to[done..until].fill(pixel);
+                    done = until;
+                    if done == to.len() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -84,6 +103,13 @@ mod tests {
             let mut copy = vec![9; pixels.len()];
             packed.copy_to(&mut copy);
             assert_eq!(&copy, pixels);
+            for start in 0..pixels.len() {
+                for end in start..=pixels.len() {
+                    let mut part = vec![9; end - start];
+                    packed.copy_part(start, &mut part);
+                    assert_eq!(part, pixels[start..end]);
+                }
+            }
         }
         assert!(Packed::new(&[]).is_empty() && !Packed::new(&flat).is_empty());
     }

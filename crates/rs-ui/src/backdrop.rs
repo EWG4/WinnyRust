@@ -435,18 +435,49 @@ pub fn load_wallpaper(
     fit: Fit,
     color: Color,
 ) -> windows::core::Result<Canvas> {
+    let (width, height) = shrunk(monitor, step);
+    let mut canvas = Canvas::new(width as i32, height as i32)?;
+    draw_wallpaper(canvas.pixels(), path, monitor, step, fit, color)?;
+    Ok(canvas)
+}
+
+fn shrunk(monitor: RECT, step: usize) -> (u32, u32) {
     let small = |length: i32| (length.max(0) as usize / step).max(2) as u32;
-    let (width, height) =
-        (small(monitor.right - monitor.left), small(monitor.bottom - monitor.top));
+    (small(monitor.right - monitor.left), small(monitor.bottom - monitor.top))
+}
+
+/// The same for a thread of its own: only the pixels, as `0x00RRGGBB` and as many as the monitor
+/// has. COM has to be initialized there.
+pub fn wallpaper_pixels(
+    path: &Path,
+    monitor: RECT,
+    fit: Fit,
+    color: Color,
+) -> windows::core::Result<Vec<u32>> {
+    let (width, height) = shrunk(monitor, 1);
+    let mut pixels = vec![0; (width * height) as usize];
+    draw_wallpaper(&mut pixels, path, monitor, 1, fit, color)?;
+    Ok(pixels)
+}
+
+fn draw_wallpaper(
+    target: &mut [u32],
+    path: &Path,
+    monitor: RECT,
+    step: usize,
+    fit: Fit,
+    color: Color,
+) -> windows::core::Result<()> {
+    let small = |length: i32| (length.max(0) as usize / step).max(2) as u32;
+    let (width, height) = shrunk(monitor, step);
     // SAFETY: no pointers are passed.
     let metric = |index| unsafe { GetSystemMetrics(index) };
     let whole = (small(metric(SM_CXVIRTUALSCREEN)), small(metric(SM_CYVIRTUALSCREEN)));
     let place = |at: i32, start| (at - metric(start)) / step as i32;
     let at = (place(monitor.left, SM_XVIRTUALSCREEN), place(monitor.top, SM_YVIRTUALSCREEN));
 
-    let mut canvas = Canvas::new(width as i32, height as i32)?;
     let background = color.0 & 0x00ff_ffff;
-    canvas.pixels().fill(background);
+    target.fill(background);
     // SAFETY: COM is initialized on this thread, the strings and GUIDs outlive their calls, and
     // the buffer has room for the rows of 4-byte pixels that the rectangle asks for.
     unsafe {
@@ -484,7 +515,7 @@ pub fn load_wallpaper(
             Height: (size.1 as i32 - (y - top)).min(height as i32 - y),
         };
         if part.Width <= 0 || part.Height <= 0 {
-            return Ok(canvas);
+            return Ok(());
         }
         let mut pixels = vec![0u32; (part.Width * part.Height) as usize];
         let bytes = std::slice::from_raw_parts_mut(
@@ -493,7 +524,7 @@ pub fn load_wallpaper(
         );
         converter.CopyPixels(&part, part.Width as u32 * 4, bytes)?;
         let (columns, rows) = (part.Width as usize, part.Height as usize);
-        for (index, line) in canvas.pixels().chunks_exact_mut(width as usize).enumerate() {
+        for (index, line) in target.chunks_exact_mut(width as usize).enumerate() {
             let Some(row) = index.checked_sub(y as usize) else { continue };
             if fit == Fit::Tile {
                 let from = &pixels[row % rows * columns..][..columns];
@@ -505,7 +536,7 @@ pub fn load_wallpaper(
             }
         }
     }
-    Ok(canvas)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -9,7 +9,6 @@ use windows::Win32::{
 
 use crate::{
     backdrop,
-    canvas::Canvas,
     geometry::{Color, Rect, rect},
     glass::{self, Edge},
     image::{Icon, Image},
@@ -18,6 +17,7 @@ use crate::{
     motion::{self, Feel, Motion},
     packed::Packed,
     reader::Notes,
+    recorder::Recorder,
     text::{Mask, Text, Type},
     theme,
 };
@@ -30,12 +30,18 @@ pub enum Align {
 }
 
 /// Everything that determines how a piece of text looks, apart from its color.
-type TextKey = (String, u32, i32, u8, i32, usize, bool);
+/// The last one is how far a glow around it reaches, or 0 for the text itself.
+type TextKey = (String, u32, i32, u8, i32, usize, bool, usize);
+
+/// A text, its size and its font.
+type WidthKey = (String, u32, u8, i32);
 
 /// Rendered text and resized pictures of the last frame.
 #[derive(Default)]
 pub struct Cache {
     texts: HashMap<TextKey, (Rc<Mask>, bool)>,
+    /// How wide a text is on one line, in points.
+    widths: RefCell<HashMap<WidthKey, (f32, bool)>>,
     images: HashMap<(u64, i32), (Rc<Image>, bool)>,
     /// By place on the screen: left, top, right, bottom.
     islands: HashMap<[i32; 4], (Rc<Image>, bool)>,
@@ -50,13 +56,14 @@ impl Cache {
     /// Forgets what the last frame did not use.
     pub(crate) fn sweep(&mut self) {
         self.texts.retain(|_, (_, used)| std::mem::take(used));
+        self.widths.get_mut().retain(|_, (_, used)| std::mem::take(used));
         self.images.retain(|_, (_, used)| std::mem::take(used));
         self.islands.retain(|_, (_, used)| std::mem::take(used));
     }
 }
 
 /// A finished background, and the key it was drawn for.
-pub(crate) type Baked = RefCell<Option<(u64, Packed)>>;
+pub(crate) type Baked = RefCell<Option<(u64, Rc<Packed>)>>;
 
 /// A place that reacts to the mouse.
 pub struct Zone<Id> {
@@ -76,7 +83,7 @@ pub struct Touch {
 const LETTERS: f32 = 0.049;
 
 pub struct Painter<'a, Id> {
-    pub(crate) canvas: Canvas<'a>,
+    pub(crate) canvas: Recorder<'a>,
     pub(crate) text: &'a Text,
     pub(crate) cache: &'a mut Cache,
     pub(crate) zones: &'a mut Vec<Zone<Id>>,
@@ -85,7 +92,7 @@ pub struct Painter<'a, Id> {
     pub(crate) scale: f32,
     pub(crate) size: (f32, f32),
     /// What lies behind the content: glass and shadow.
-    pub(crate) glass: Option<&'a Packed>,
+    pub(crate) glass: Option<&'a Rc<Packed>>,
     pub(crate) baked: Option<&'a Baked>,
     /// The top left corner of the content on the screen.
     pub(crate) corner: (i32, i32),
@@ -257,6 +264,7 @@ impl<Id: Clone + PartialEq + Hash> Painter<'_, Id> {
         width: f32,
         lines: usize,
         align: Align,
+        glow: usize,
     ) -> Option<Rc<Mask>> {
         // On one line there is nothing to center.
         let middle = lines > 1 && matches!(align, Align::Center);
@@ -270,10 +278,16 @@ impl<Id: Clone + PartialEq + Hash> Painter<'_, Id> {
             kind.weight(),
             lines,
             middle,
+            glow,
         );
         if let Some((mask, used)) = self.cache.texts.get_mut(&key) {
             *used = true;
             return Some(Rc::clone(mask));
+        }
+        if glow > 0 {
+            let soft = Rc::new(self.mask(text, kind, width, lines, align, 0)?.blurred(glow));
+            self.cache.texts.insert(key, (Rc::clone(&soft), true));
+            return Some(soft);
         }
         let mask = if kind.is_words() {
             self.text.render(text, kind, self.scale, limit, lines, middle)
@@ -311,7 +325,7 @@ impl<Id: Clone + PartialEq + Hash> Painter<'_, Id> {
         {
             notes.text(area, text);
         }
-        let Some(mask) = self.mask(text, kind, area.w, lines, align) else { return 0.0 };
+        let Some(mask) = self.mask(text, kind, area.w, lines, align, 0) else { return 0.0 };
         let (left, width) = (area.x * self.scale, area.w * self.scale);
         let x = match align {
             Align::Left => left,
@@ -322,14 +336,7 @@ impl<Id: Clone + PartialEq + Hash> Painter<'_, Id> {
         if kind.is_words() && lines == 1 {
             y -= mask.text_height * LETTERS;
         }
-        self.canvas.mask(
-            x.round() as i32 + mask.left,
-            y.round() as i32 + mask.top,
-            mask.width,
-            mask.height,
-            &mask.coverage,
-            color,
-        );
+        self.canvas.mask(x.round() as i32 + mask.left, y.round() as i32 + mask.top, &mask, color);
         mask.text_width / self.scale
     }
 
@@ -339,16 +346,16 @@ impl<Id: Clone + PartialEq + Hash> Painter<'_, Id> {
         if text.is_empty() || area.is_empty() {
             return;
         }
-        let Some(mask) = self.mask(text, kind, area.w, lines, Align::Center) else { return };
         let reach = (2.6 * self.scale).round().max(1.0) as usize;
-        let soft = mask.blurred(reach);
-        let x = area.x * self.scale + (area.w * self.scale - mask.text_width) / 2.0;
-        let mut y = area.y * self.scale + (area.h * self.scale - mask.text_height) / 2.0;
+        let soft = self.mask(text, kind, area.w, lines, Align::Center, reach);
+        let Some(soft) = soft else { return };
+        let x = area.x * self.scale + (area.w * self.scale - soft.text_width) / 2.0;
+        let mut y = area.y * self.scale + (area.h * self.scale - soft.text_height) / 2.0;
         if lines == 1 {
-            y -= mask.text_height * LETTERS;
+            y -= soft.text_height * LETTERS;
         }
         let place = (x.round() as i32 + soft.left, y.round() as i32 + soft.top);
-        self.canvas.mask(place.0, place.1, soft.width, soft.height, &soft.coverage, color);
+        self.canvas.mask(place.0, place.1, &soft, color);
     }
 
     /// An existing layout, vertically centered in `area`, starting at `x`.
@@ -358,7 +365,7 @@ impl<Id: Clone + PartialEq + Hash> Painter<'_, Id> {
             - mask.text_height * LETTERS;
         let (x, y) = ((x * self.scale).round() as i32, y.round() as i32);
         let place = (x + mask.left, y + mask.top);
-        self.canvas.mask(place.0, place.1, mask.width, mask.height, &mask.coverage, color);
+        self.canvas.mask(place.0, place.1, &Rc::new(mask), color);
     }
 
     /// A symbol of Segoe Fluent Icons in the middle of `area`.
@@ -374,7 +381,13 @@ impl<Id: Clone + PartialEq + Hash> Painter<'_, Id> {
     }
 
     pub fn text_width(&self, text: &str, kind: Type) -> f32 {
-        self.text.width(text, kind, self.scale)
+        let size = (kind.size * self.scale * 8.0) as u32;
+        let key = (text.to_owned(), size, kind.family_index(), kind.weight());
+        let mut widths = self.cache.widths.borrow_mut();
+        let known =
+            widths.entry(key).or_insert_with(|| (self.text.width(text, kind, self.scale), true));
+        known.1 = true;
+        known.0
     }
 
     /// Draws a picture as large as fits into `area`, resampled once and on whole pixels.
@@ -407,12 +420,13 @@ impl<Id: Clone + PartialEq + Hash> Painter<'_, Id> {
         self.canvas.image(x, y, &image, opacity);
     }
 
-    /// Draws a picture that has its final size already, in the middle of `area`.
+    /// Draws a picture that has its final size already, in the middle of `area`. Draws it in every
+    /// frame, so it is for pictures that change with every frame.
     pub fn picture(&mut self, area: Rect, image: &Image, opacity: f32) {
         let (x, y) = area.center();
         let x = (x * self.scale - image.width as f32 / 2.0).round() as i32;
         let y = (y * self.scale - image.height as f32 / 2.0).round() as i32;
-        self.canvas.image(x, y, image, opacity);
+        self.canvas.image_now(x, y, image, opacity);
     }
 
     /// The glass of the window. Comes first in every frame.
@@ -437,7 +451,9 @@ impl<Id: Clone + PartialEq + Hash> Painter<'_, Id> {
         self.background();
         panes(self);
         if let Some(baked) = self.baked {
-            baked.replace(Some((key, Packed::like(self.glass, self.canvas.pixels()))));
+            let glass = self.glass.map(Rc::as_ref);
+            let packed = self.canvas.bake(|pixels| Packed::like(glass, pixels));
+            baked.replace(packed.map(|packed| (key, packed)));
         }
     }
 

@@ -28,12 +28,13 @@ use windows::Win32::{
             GetWindowRect, HTTRANSPARENT, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, MSGFLT_ALLOW,
             PostMessageW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SWP_NOACTIVATE, SWP_NOMOVE,
             SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, WHEEL_DELTA, WINDOW_EX_STYLE,
-            WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-            WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-            WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
-            WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_XBUTTONUP, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+            WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETOBJECT, WM_LBUTTONDOWN,
+            WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_TIMER,
+            WM_XBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_POPUP,
         },
     },
 };
@@ -41,7 +42,6 @@ use windows::core::w;
 
 use crate::{
     backdrop::{self, Backdrop},
-    canvas::Canvas,
     flow::Picture,
     frame,
     glass::{self, Edge},
@@ -51,6 +51,7 @@ use crate::{
     packed::Packed,
     painter::{Baked, Cache, Painter, Zone},
     reader::{self, Nodes, Notes},
+    recorder::{Frame, Recorder},
     surface::Surface,
     text::Text,
     theme,
@@ -130,6 +131,12 @@ struct Host<V: View> {
     view: Rc<V>,
     text: Text,
     surface: RefCell<Option<Surface>>,
+    /// The newest frame.
+    newest: RefCell<Option<Rc<Frame>>>,
+    /// The frame that the surface holds. `None` if it holds only parts of one, or nothing.
+    ready: RefCell<Option<Rc<Frame>>>,
+    /// The frame that Windows shows.
+    shown: RefCell<Option<Rc<Frame>>>,
     cache: RefCell<Cache>,
     zones: RefCell<Vec<Zone<V::Id>>>,
     scale: Cell<f32>,
@@ -141,10 +148,15 @@ struct Host<V: View> {
     /// When the last frame was, while something moves.
     clock: Cell<Option<Instant>>,
     opening: Cell<Opening>,
+    /// What is shown of it on the way.
+    stage: RefCell<Option<Surface>>,
     /// Somebody drags the window or one of its edges.
     dragged: Cell<bool>,
     /// Keeps the picture that is on the screen, whatever changes.
     frozen: Cell<bool>,
+    /// What should be on the screen now.
+    #[cfg(debug_assertions)]
+    screen: RefCell<Vec<u32>>,
     /// Whether there is one.
     is_painted: Cell<bool>,
     takes_focus: bool,
@@ -161,7 +173,7 @@ struct Host<V: View> {
 /// The finished glass, for one place and size of the window.
 struct Material {
     place: RECT,
-    pixels: Packed,
+    pixels: Rc<Packed>,
     /// The glass with the panes that never move, and what they were drawn for.
     baked: Baked,
 }
@@ -301,6 +313,9 @@ impl<V: View> ViewWindow<V> {
             view,
             text: Text::get()?,
             surface: RefCell::default(),
+            newest: RefCell::default(),
+            ready: RefCell::default(),
+            shown: RefCell::default(),
             cache: RefCell::default(),
             zones: RefCell::default(),
             scale: Cell::new(options.scale),
@@ -310,8 +325,11 @@ impl<V: View> ViewWindow<V> {
             motion: RefCell::default(),
             clock: Cell::new(None),
             opening: Cell::new(Opening::DONE),
+            stage: RefCell::default(),
             dragged: Cell::new(false),
             frozen: Cell::new(false),
+            #[cfg(debug_assertions)]
+            screen: RefCell::default(),
             is_painted: Cell::new(false),
             takes_focus: !options.ex_style.contains(WS_EX_NOACTIVATE),
             pointer: Cell::new(None),
@@ -444,7 +462,7 @@ impl<V: View> ViewWindow<V> {
 
     /// The pixels of a frame as premultiplied `0xAARRGGBB`, for tests and pictures.
     pub fn snapshot(&self) -> windows::core::Result<(usize, usize, Vec<u32>)> {
-        self.host.frame(self.hwnd())?;
+        self.host.compose(self.hwnd(), true)?;
         let mut surface = self.host.surface.borrow_mut();
         let Some(surface) = surface.as_mut() else { return Ok((0, 0, Vec::new())) };
         let (width, height) = surface.size();
@@ -487,34 +505,41 @@ impl<V: View> ViewWindow<V> {
     }
 }
 
-/// Copies `from`, made smaller around `pivot`.
+/// Copies `from`, made smaller around `pivot`. Writes every pixel of `to`.
 fn zoom_into(to: &mut [u32], from: &[u32], width: usize, zoom: f32, pivot: (f32, f32)) {
     let height = from.len() / width;
     // In 1/256 of a pixel.
     let place = |at: usize, pivot: f32| {
         (((at as f32 + 0.5 - pivot) / zoom + pivot - 0.5) * 256.0).round() as i32
     };
+    let there = |place: i32, length: usize| place >= 0 && ((place >> 8) as usize + 1) < length;
     let columns: Vec<i32> = (0..width).map(|x| place(x, pivot.0)).collect();
+    // They only grow, so what lies beside the picture is at both ends.
+    let first = columns.iter().position(|x| there(*x, width)).unwrap_or(width);
+    let last = columns.iter().rposition(|x| there(*x, width)).map_or(first, |last| last + 1);
+    let columns: Vec<(usize, u32)> =
+        columns[first..last].iter().map(|x| ((x >> 8) as usize, (x & 255) as u32)).collect();
+    let mix = |a: u32, b: u32, f: u32| {
+        let half = |a: u32, b: u32| {
+            ((a & 0x00ff_00ff) * (256 - f) + (b & 0x00ff_00ff) * f) >> 8 & 0x00ff_00ff
+        };
+        half(a, b) | half(a >> 8, b >> 8) << 8
+    };
     for (y, row) in to.chunks_exact_mut(width).enumerate() {
         let y = place(y, pivot.1);
-        if y < 0 || (y >> 8) as usize + 1 >= height {
+        if !there(y, height) {
+            row.fill(0);
             continue;
         }
-        let (above, fy) = ((y >> 8) as usize * width, (y & 255) as u32);
-        for (pixel, &x) in row.iter_mut().zip(&columns) {
-            if x < 0 || (x >> 8) as usize + 1 >= width {
-                continue;
-            }
-            let (at, fx) = (above + (x >> 8) as usize, (x & 255) as u32);
-            let mix = |a: u32, b: u32, f: u32| {
-                let half = |a: u32, b: u32| {
-                    ((a & 0x00ff_00ff) * (256 - f) + (b & 0x00ff_00ff) * f) >> 8 & 0x00ff_00ff
-                };
-                half(a, b) | half(a >> 8, b >> 8) << 8
-            };
-            let upper = mix(from[at], from[at + 1], fx);
-            let lower = mix(from[at + width], from[at + width + 1], fx);
-            *pixel = mix(upper, lower, fy);
+        let (above, below) = from[(y >> 8) as usize * width..][..2 * width].split_at(width);
+        let fy = (y & 255) as u32;
+        row[..first].fill(0);
+        row[last..].fill(0);
+        for (pixel, &(x, fx)) in row[first..last].iter_mut().zip(&columns) {
+            let (a, b, c, d) = (above[x], above[x + 1], below[x], below[x + 1]);
+            // Most of a window has one color, and mixing that changes nothing.
+            *pixel =
+                if a == b && a == c && a == d { a } else { mix(mix(a, b, fx), mix(c, d, fx), fy) };
         }
     }
 }
@@ -589,6 +614,7 @@ impl<V: View> Host<V> {
             let size = (place.right - place.left) * (place.bottom - place.top);
             let pixels =
                 if is_clear { Packed::default() } else { Packed::new(&vec![0; size as usize]) };
+            let pixels = Rc::new(pixels);
             self.glass.replace(Some(Material { place, pixels, baked: RefCell::default() }));
             return;
         }
@@ -621,13 +647,19 @@ impl<V: View> Host<V> {
         }
         // While an edge is dragged, every picture is used only once.
         let once = self.dragged.get();
-        let pixels = if once { Packed::Pixels(pixels) } else { Packed::new(&pixels) };
+        let pixels = Rc::new(if once { Packed::Pixels(pixels) } else { Packed::new(&pixels) });
         self.glass.replace(Some(Material { place, pixels, baked: RefCell::default() }));
     }
 
     /// Draws the content. Nothing is on the screen yet.
     fn frame(&self, hwnd: HWND) -> windows::core::Result<()> {
-        if self.frozen.get() && self.is_painted.get() {
+        self.compose(hwnd, self.opening.get().value != 1.0)
+    }
+
+    /// `wants_all`: every pixel is needed, not only those that are new.
+    fn compose(&self, hwnd: HWND, wants_all: bool) -> windows::core::Result<()> {
+        let can_wait = !wants_all || self.ready.borrow().is_some();
+        if self.frozen.get() && self.is_painted.get() && can_wait {
             return Ok(());
         }
         let mut client = RECT::default();
@@ -656,25 +688,22 @@ impl<V: View> Host<V> {
         let mut surface = self.surface.borrow_mut();
         if surface.as_ref().is_some_and(|surface| surface.size() != (width, height)) {
             *surface = None; // free the old pixels before allocating new ones
+            self.ready.replace(None);
         }
-        let surface = match surface.as_mut() {
-            Some(surface) => surface,
-            None => surface.insert(Surface::new(width, height)?),
-        };
         let scale = self.scale.get();
         let now = Instant::now();
         let step = self.clock.get().map_or(1.0 / 60.0, |last| (now - last).as_secs_f32());
         let mut zones = Vec::new();
         let mut notes = reader::is_listening().then(Notes::default);
-        let moving = {
+        let (moving, drawn) = {
             let hovered = self.hovered.borrow();
             let held = self.held.borrow();
             let glass = self.glass.borrow();
             let mut cache = self.cache.borrow_mut();
             let mut motion = self.motion.borrow_mut();
             motion.begin(step);
-            let mut canvas = Canvas::new(surface.pixels(), width, height);
-            canvas.set_origin(margin, margin);
+            let size = (client.right, client.bottom);
+            let canvas = Recorder::new(&mut surface, size, (margin, margin));
             let inner = |size: i32| (size - 2 * margin) as f32 / scale;
             let mut painter = Painter {
                 canvas,
@@ -693,9 +722,18 @@ impl<V: View> Host<V> {
                 notes: notes.as_mut(),
             };
             theme::within(self.edge.ground(), || self.view.draw(&mut painter));
+            let Painter { canvas, .. } = painter;
+            let (ready, shown) = (self.ready.borrow(), self.shown.borrow());
+            let drawn = canvas.finish(ready.as_deref(), shown.as_deref(), wants_all);
             cache.sweep();
-            motion.end()
+            (motion.end(), drawn)
         };
+        let (frame, is_whole) = drawn.inspect_err(|_| {
+            self.ready.replace(None);
+        })?;
+        let frame = Rc::new(frame);
+        self.ready.replace(is_whole.then(|| Rc::clone(&frame)));
+        self.newest.replace(Some(frame));
         if let Some(notes) = notes {
             let areas: Vec<_> = zones.iter().map(|zone| zone.area).collect();
             reader::publish(hwnd, &self.nodes, reader::gather(hwnd, &areas, notes, scale));
@@ -708,9 +746,17 @@ impl<V: View> Host<V> {
         Ok(())
     }
 
+    /// Gives the pixels back. Windows keeps what is on the screen.
+    fn drop_surface(&self) {
+        self.surface.replace(None);
+        self.ready.replace(None);
+    }
+
     /// Everything that can be drawn again, for a window nobody sees.
     fn forget(&self) {
-        self.surface.replace(None);
+        self.drop_surface();
+        self.newest.replace(None);
+        self.shown.replace(None);
         self.glass.replace(None);
         self.cache.replace(Cache::default());
     }
@@ -761,6 +807,19 @@ impl<V: View> Host<V> {
 
     /// Puts the last frame on the screen.
     fn present(&self, hwnd: HWND) -> windows::core::Result<()> {
+        let Opening { value, from_top, .. } = self.opening.get();
+        let wants_all = value != 1.0 || self.shown.borrow().is_none();
+        if wants_all && self.ready.borrow().is_none() {
+            self.compose(hwnd, true)?;
+        }
+        let Some(newest) = self.newest.borrow().clone() else { return Ok(()) };
+        let areas = newest.changes(self.shown.borrow().as_deref());
+        if value == 1.0 && areas.is_empty() {
+            // It would look the same.
+            self.shown.replace(Some(newest));
+            self.rest(hwnd);
+            return Ok(());
+        }
         let mut whole = self.surface.borrow_mut();
         let Some(surface) = whole.as_mut() else { return Ok(()) };
         let mut place = RECT::default();
@@ -772,27 +831,70 @@ impl<V: View> Host<V> {
             return Ok(());
         }
         let at = POINT { x: place.left, y: place.top };
-        let Opening { value, from_top, .. } = self.opening.get();
         if value == 1.0 {
-            let result = surface.show(hwnd, at, 255);
+            self.stage.replace(None);
+            let is_all = areas.first() == Some(&newest.whole());
+            let result = if is_all {
+                surface.show(hwnd, at, 255)
+            } else {
+                areas.iter().try_for_each(|&area| surface.show_part(hwnd, at, area))
+            };
             self.is_painted.set(result.is_ok());
-            if self.edge == Edge::Clear && self.clock.get().is_none() {
-                // Windows keeps what is on the screen, so between two changes nobody needs it.
-                *whole = None;
-            } else if size.0 as usize * size.1 as usize > LARGE {
-                // SAFETY: our live window, and no callback. This starts the time anew.
-                unsafe { SetTimer(Some(hwnd), REST_TIMER, REST, None) };
-            }
+            #[cfg(debug_assertions)]
+            self.compare(surface, &areas, result.is_ok());
+            // After a failure nobody knows what is there.
+            self.shown.replace(result.is_ok().then_some(newest));
+            drop(whole);
+            self.rest(hwnd);
             return result;
         }
+        self.shown.replace(None);
         let (width, height) = surface.size();
-        let mut stage = Surface::new(width, height)?;
+        let mut stage = self.stage.borrow_mut();
+        let stage = match stage.as_mut().filter(|stage| stage.size() == (width, height)) {
+            Some(_) => stage.as_mut(),
+            None => Some(stage.insert(Surface::new(width, height)?)),
+        };
+        let Some(stage) = stage else { return Ok(()) };
         // Grows out of the edge next to the bar.
         let zoom = 0.84 + 0.16 * value;
         let pivot = if from_top { 0.0 } else { height as f32 };
         zoom_into(stage.pixels(), surface.pixels(), width, zoom, (width as f32 / 2.0, pivot));
         let alpha = (value * 1.35).clamp(0.0, 1.0) * 255.0;
         stage.show(hwnd, at, alpha as u8)
+    }
+
+    /// Between two changes nobody needs the pixels.
+    fn rest(&self, hwnd: HWND) {
+        let Some((width, height)) = self.surface.borrow().as_ref().map(Surface::size) else {
+            return;
+        };
+        if self.edge == Edge::Clear && self.clock.get().is_none() {
+            self.drop_surface();
+        } else if width * height > LARGE {
+            // SAFETY: our live window, and no callback. This starts the time anew.
+            unsafe { SetTimer(Some(hwnd), REST_TIMER, REST, None) };
+        }
+    }
+
+    /// In tests: the parts have to add up to what a new picture would be.
+    #[cfg(debug_assertions)]
+    fn compare(&self, surface: &mut Surface, areas: &[RECT], worked: bool) {
+        let (width, height) = surface.size();
+        let mut screen = self.screen.borrow_mut();
+        screen.resize(width * height, 0);
+        for area in areas {
+            for y in area.top as usize..area.bottom as usize {
+                let row = y * width + area.left as usize..y * width + area.right as usize;
+                screen[row.clone()].copy_from_slice(&surface.pixels()[row]);
+            }
+        }
+        if let Some(frame) = &*self.newest.borrow()
+            && worked
+            && let Some(all) = frame.picture()
+        {
+            assert!(*screen == all, "a part of the window was not drawn");
+        }
     }
 
     fn paint(&self, hwnd: HWND) {
@@ -914,6 +1016,10 @@ impl<V: View> WindowHandler for Host<V> {
                 self.forget();
             }
         }
+        if matches!(msg, WM_SIZE | WM_SHOWWINDOW | WM_DISPLAYCHANGE) {
+            // Windows may have made room for a new picture.
+            self.shown.replace(None);
+        }
         let recolored = msg == theme::changed_message();
         if recolored || (msg == WM_SETTINGCHANGE && l.0 != 0) {
             // Some palettes follow Windows.
@@ -934,7 +1040,7 @@ impl<V: View> WindowHandler for Host<V> {
         if msg == WM_TIMER && w.0 == REST_TIMER {
             // SAFETY: `hwnd` is our live window.
             let _ = unsafe { KillTimer(Some(hwnd), REST_TIMER) };
-            self.surface.replace(None);
+            self.drop_surface();
             return Some(LRESULT(0));
         }
         if msg == WM_FADE {
@@ -1110,6 +1216,53 @@ mod tests {
         assert_eq!(drawn(), 2);
     }
 
+    #[test]
+    fn zooming_leaves_nothing_behind() {
+        let (width, height) = (40, 30);
+        let from: Vec<u32> = (0..width * height)
+            .map(|at| if at / width > 12 { 0xff20_3040 } else { at as u32 * 0x0001_0305 })
+            .collect();
+        let mut clean = vec![0; from.len()];
+        zoom_into(&mut clean, &from, width, 0.8, (20.0, 30.0));
+        let mut used = vec![7; from.len()];
+        zoom_into(&mut used, &from, width, 0.8, (20.0, 30.0));
+        assert!(clean == used);
+        assert_eq!((clean[0], clean[28 * width + 20]), (0, 0xff20_3040));
+        let mut same = vec![0; from.len()];
+        zoom_into(&mut same, &from, width, 1.0, (20.0, 30.0));
+        assert_eq!(same[5 * width + 7], from[5 * width + 7]);
+    }
+
+    /// [`Host::compare`] looks at the pixels after every step.
+    #[test]
+    fn parts_add_up_to_the_whole() {
+        let area = RECT { left: 0, top: 0, right: 200, bottom: 80 };
+        for edge in [Edge::Card(18.0), Edge::Dock, Edge::Clear] {
+            let mut options = ViewOptions::popup("rs-ui-test-parts", area, 1.0);
+            options.edge = edge;
+            let window = ViewWindow::create(&options, Rc::new(Probe::default())).unwrap();
+            let margin = window.margin();
+            for turn in 0..60 {
+                if turn % 5 == 0 {
+                    let x = [20, 70, 150][turn / 5 % 3] + margin;
+                    let at = LPARAM(((20 + margin) << 16 | x) as isize);
+                    // SAFETY: our own live window on this thread; no pointers are passed.
+                    unsafe { SendMessageW(window.hwnd(), WM_MOUSEMOVE, None, Some(at)) };
+                }
+                if turn == 33 {
+                    // As after two seconds without a change.
+                    window.host.drop_surface();
+                }
+                if turn == 47 {
+                    window.snapshot().unwrap();
+                }
+                window.draw_now();
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            assert!(window.host.shown.borrow().is_some());
+        }
+    }
+
     /// Real window, real messages: pressing a button changes the mouse capture, which re-enters
     /// the window procedure.
     #[test]
@@ -1203,7 +1356,7 @@ mod tests {
             host.frame(window.hwnd()).unwrap();
         });
         time("after a rest", 60, &|| {
-            host.surface.replace(None);
+            host.drop_surface();
             host.frame(window.hwnd()).unwrap();
         });
         let (_, _, pixels) = window.snapshot().unwrap();

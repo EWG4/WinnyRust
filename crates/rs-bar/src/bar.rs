@@ -336,6 +336,10 @@ impl Bar {
         Ok(bar)
     }
 
+    pub fn draw_now(&self) {
+        self.window.draw_now();
+    }
+
     /// Hides the bar and gives its space back, even if somebody still holds on to it.
     pub fn retire(&self) {
         self.reserve.release();
